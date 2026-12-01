@@ -41,6 +41,10 @@ supervised:
   lr_patience: 2
   lr_factor: 0.1
   resume: null
+  resume_reset_training_state: false # true: reset lr/scheduler/best_val_loss/patience on resume (e.g. after changing data_paths)
+  entry_shuffle_buffer: 50000 # puzzles buffered for streaming shuffle (train only); 0 disables
+  sample_shuffle_buffer: 4096 # positions buffered for streaming shuffle (~30KB each per worker); 0 disables
+  defender_policy_weight: 1.0 # policy loss weight for defender plies; 0 = learn attacker moves only
   max_time: null
   amp: false # Set true on CUDA GPUs (Tensor Cores) for speed/memory gains; keep false on CPU/MPS.
 

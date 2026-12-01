@@ -61,6 +61,17 @@ class SupervisedConfig:
     lr_patience: int = 3
     lr_factor: float = 0.5
     resume: Optional[str] = None
+    # On resume, reset LR/weight decay to this config, recreate the LR scheduler and
+    # clear best_val_loss/patience (use when switching datasets). Weights and Adam
+    # moments are still loaded.
+    resume_reset_training_state: bool = False
+    # Streaming shuffle (train split only). Entry buffer shuffles puzzles (cheap);
+    # sample buffer shuffles featurized positions (~30KB each, per worker).
+    entry_shuffle_buffer: int = 50000
+    sample_shuffle_buffer: int = 4096
+    # Policy loss weight for defender plies (even moves_to_mate). Defender labels are
+    # often one of several equally good moves; 0 drops them from the policy loss.
+    defender_policy_weight: float = 1.0
     max_time: Optional[float] = None
     amp: bool = False
     logging: SupervisedLoggingConfig = field(default_factory=SupervisedLoggingConfig)
