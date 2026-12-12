@@ -14,13 +14,19 @@ hydra:
     subdir: ${hydra.job.num}
 
 supervised:
+  # weight = share of training positions per epoch (all entries weighted, or none).
+  # minimal_endgames_value.jsonl: value-only (policy left to RL); build it with
+  # download/_7_build_minimal_endgame_value_dataset.py.
   data_paths:
-    - ${hydra:runtime.cwd}/data/mate_in_1_flipped_expanded.jsonl
-    - ${hydra:runtime.cwd}/data/mate_in_2_flipped_expanded.jsonl
-    - ${hydra:runtime.cwd}/data/mate_in_3_flipped_expanded.jsonl
-    - ${hydra:runtime.cwd}/data/mate_in_4_flipped_expanded.jsonl
-    - ${hydra:runtime.cwd}/data/mate_in_5_flipped_expanded.jsonl
-    - ${hydra:runtime.cwd}/data/endgame_without_mate_flipped_expanded.jsonl
+    - {path: "${hydra:runtime.cwd}/data/mate_in_1_flipped.json", weight: 0.10}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_2_flipped.json", weight: 0.15}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_3_flipped.json", weight: 0.20}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_4_flipped.json", weight: 0.15}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_5_flipped.json", weight: 0.10}
+    - {path: "${hydra:runtime.cwd}/data/endgame_without_mate_flipped.json", weight: 0.25}  # non-mate tactics
+    - {path: "${hydra:runtime.cwd}/data/minimal_endgames_value.jsonl", weight: 0.05}
+  epoch_samples: 5000000 # training positions per epoch; null = every position once
+  max_epoch_repeats: 4 # cap on passes over one source per epoch (small files like mate_in_5)
   epochs: 10
   batch_size: 128
   val_batch_size: null  # If null, uses batch_size. Set to e.g. 512 for faster validation.
@@ -33,8 +39,9 @@ supervised:
   num_workers: auto
   max_rows: null
   device: auto
-  skip_value_sources:
-    - endgame_without_mate_flipped
+  skip_value_sources: # file stems (or bucket labels m1..m6plus/endgame) excluded from the value loss
+    - endgame_without_mate_flipped # non-mate tactics: ±1 by ply parity is not a real outcome
+    - endgame_without_mate_flipped_expanded # same data, processed by download/_4_build_value_dataset.py
   val_split: 0.1
   seed: 1337
   early_stop_patience: 10
@@ -44,7 +51,7 @@ supervised:
   resume_reset_training_state: false # true: reset lr/scheduler/best_val_loss/patience on resume (e.g. after changing data_paths)
   entry_shuffle_buffer: 50000 # puzzles buffered for streaming shuffle (train only); 0 disables
   sample_shuffle_buffer: 4096 # positions buffered for streaming shuffle (~30KB each per worker); 0 disables
-  defender_policy_weight: 1.0 # policy loss weight for defender plies; 0 = learn attacker moves only
+  defender_policy_weight: 0.0 # policy loss weight for defender plies (mate and tactics); 0 = learn attacker moves only
   max_time: null
   amp: false # Set true on CUDA GPUs (Tensor Cores) for speed/memory gains; keep false on CPU/MPS.
 

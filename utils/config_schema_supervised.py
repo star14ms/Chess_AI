@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional, List, Union
+from typing import Any, Optional, List, Union
 
 from utils.config_schema_rl import Config
 
@@ -30,7 +30,9 @@ class SupervisedLoggingConfig:
 
 @dataclass
 class SupervisedConfig:
-    data_paths: List[str] = field(
+    # Each item is a path, or {path: ..., weight: ...}. With weights (all or none),
+    # a source gets weight/sum(weights) of the training positions of an epoch.
+    data_paths: List[Any] = field(
         default_factory=lambda: [
             "data/mate_in_1_flipped_expanded.jsonl",
             "data/mate_in_2_flipped_expanded.jsonl",
@@ -69,8 +71,15 @@ class SupervisedConfig:
     # sample buffer shuffles featurized positions (~30KB each, per worker).
     entry_shuffle_buffer: int = 50000
     sample_shuffle_buffer: int = 4096
-    # Policy loss weight for defender plies (even moves_to_mate). Defender labels are
-    # often one of several equally good moves; 0 drops them from the policy loss.
+    # Training positions per epoch when data_paths has weights (null = every
+    # position of every source once). Large sources rotate their start offset so
+    # successive epochs cover them; small sources are repeated.
+    epoch_samples: Optional[int] = None
+    # Cap on passes over one source per epoch, to limit memorising small sources.
+    max_epoch_repeats: Optional[float] = 4.0
+    # Policy loss weight for defender plies (the side being mated, or the side not
+    # making the tactic). Their labels are often one of several equally good moves;
+    # 0 drops them from the policy loss.
     defender_policy_weight: float = 1.0
     max_time: Optional[float] = None
     amp: bool = False

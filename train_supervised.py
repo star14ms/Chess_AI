@@ -1,9 +1,11 @@
 import hashlib
+import itertools
 import json
 import math
 import os
 import time
 import random
+from dataclasses import dataclass
 
 import chess
 import numpy as np
@@ -26,7 +28,6 @@ from chess_gym.chess_custom import LegacyChessBoard, FullyTrackedBoard
 from MCTS.training_modules.chess import create_chess_network
 from utils.profile_model import profile_model, format_time
 from utils.training_utils import (
-    count_dataset_entries,
     iter_csv_rows,
     iter_json_array,
     load_checkpoint,
@@ -68,11 +69,41 @@ class MateInOneDataset(Dataset):
         return torch.from_numpy(obs).float(), torch.tensor(action_index, dtype=torch.long)
 
 
+SOURCE_LABELS = ("m1", "m2", "m3", "m4", "m5", "m6plus", "endgame")
+ROLE_UNKNOWN, ROLE_ATTACKER, ROLE_DEFENDER = 0, 1, 2
+
+
+@dataclass
+class DataSource:
+    path: str
+    source_type: str  # "json" | "jsonl" | "csv"
+    n_entries: int
+    samples_per_entry: float
+    weight: float | None = None
+
+    @property
+    def stem(self) -> str:
+        return os.path.splitext(os.path.basename(self.path))[0]
+
+    @property
+    def is_endgame(self) -> bool:
+        return "endgame" in self.stem.lower()
+
+
 class MateInOneIterableDataset(IterableDataset):
+    """Streams training positions from several sources.
+
+    Entries are drawn from the sources by a shared schedule: source i
+    contributes exactly `entry_quotas[i]` entries per epoch, spread uniformly
+    over the epoch. A source whose quota exceeds its size is cycled; a source
+    whose quota is smaller starts at a rotating offset so successive epochs
+    cover all of it.
+    """
+
     def __init__(
         self,
         cfg,
-        data_paths: list[str],
+        sources: list[DataSource],
         split: str,
         val_split: float,
         seed: int,
@@ -81,11 +112,13 @@ class MateInOneIterableDataset(IterableDataset):
         world_size: int = 1,
         entry_shuffle_buffer: int = 0,
         sample_shuffle_buffer: int = 0,
+        entry_quotas: list[int] | None = None,
+        skip_value_sources: set[str] | None = None,
     ):
         if split not in {"train", "val"}:
             raise ValueError("split must be 'train' or 'val'.")
         self.cfg = cfg
-        self.data_paths = data_paths
+        self.sources = sources
         self.split = split
         self.val_split = val_split
         self.seed = seed
@@ -94,10 +127,15 @@ class MateInOneIterableDataset(IterableDataset):
         self.world_size = world_size
         self.entry_shuffle_buffer = max(0, int(entry_shuffle_buffer or 0))
         self.sample_shuffle_buffer = max(0, int(sample_shuffle_buffer or 0))
+        self.entry_quotas = (
+            list(entry_quotas) if entry_quotas is not None else [s.n_entries for s in sources]
+        )
+        # Matches a file stem (e.g. "endgame_without_mate_flipped") or a bucket label ("endgame").
+        self.skip_value_sources = set(skip_value_sources or ())
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
-        """Change the shuffle order per epoch. Call before iterating the DataLoader."""
+        """Change the shuffle order and rotating offsets per epoch. Call before iterating."""
         self.epoch = int(epoch)
 
     def __iter__(self):
@@ -115,42 +153,51 @@ class MateInOneIterableDataset(IterableDataset):
         return samples
 
     def _iter_entries(self):
-        sources = []
-        for data_path in self.data_paths:
-            lower_path = data_path.lower()
-            if lower_path.endswith(".jsonl"):
-                entry_iter = _iter_json_lines(data_path)
-                source_type = "jsonl"
-            elif lower_path.endswith(".json"):
-                entry_iter = iter_json_array(data_path)
-                source_type = "json"
-            else:
-                entry_iter = iter_csv_rows(data_path)
-                source_type = "csv"
-            source_is_endgame = "endgame" in os.path.basename(lower_path)
-            sources.append((entry_iter, source_type, source_is_endgame))
-
-        # This RNG must be identical across workers/ranks: sharding below is by
-        # global index, so every worker has to see the same entry order.
+        """Yield (entry, source_index). Identical on every worker/rank: sharding is by index."""
         rng = random.Random(f"{self.seed}:{self.epoch}:entries")
-        active = list(range(len(sources)))
+        cycle = self.split == "train"
+        remaining = list(self.entry_quotas)
+        iterators = []
+        for source, quota in zip(self.sources, remaining):
+            start = 0
+            if cycle and 0 < quota < source.n_entries:
+                start = (self.epoch * quota) % source.n_entries
+            iterators.append(_iter_source(source, start))
 
-        def interleaved():
-            while active:
-                active_idx = rng.randrange(len(active))
-                source_id = active[active_idx]
-                iterator, source_type, source_is_endgame = sources[source_id]
+        def scheduled():
+            total = sum(remaining)
+            while total > 0:
+                pick = rng.randrange(total)
+                idx = 0
+                while pick >= remaining[idx]:
+                    pick -= remaining[idx]
+                    idx += 1
                 try:
-                    entry = next(iterator)
+                    entry = next(iterators[idx])
                 except StopIteration:
-                    active.pop(active_idx)
-                    continue
-                yield entry, source_type, source_is_endgame
+                    entry = None
+                    if cycle:
+                        iterators[idx] = _iter_source(self.sources[idx], 0)
+                        entry = next(iterators[idx], None)
+                    if entry is None:  # empty source, or val split exhausted early
+                        total -= remaining[idx]
+                        remaining[idx] = 0
+                        continue
+                remaining[idx] -= 1
+                total -= 1
+                yield entry, idx
 
-        entries = interleaved()
+        entries = scheduled()
         if self.entry_shuffle_buffer > 1:
             entries = _shuffle_buffer(entries, self.entry_shuffle_buffer, rng)
         return entries
+
+    def _has_value(self, source: DataSource, source_id: torch.Tensor) -> bool:
+        if not self.skip_value_sources:
+            return True
+        if source.stem in self.skip_value_sources:
+            return False
+        return SOURCE_LABELS[int(source_id)] not in self.skip_value_sources
 
     def _iter_samples(self, global_worker_id: int, global_num_workers: int):
         max_rows = self.max_rows
@@ -161,9 +208,18 @@ class MateInOneIterableDataset(IterableDataset):
         input_channels = self.cfg.network.input_channels
         history_steps = self.cfg.env.history_steps
 
+        def featurize(board):
+            obs = board.get_board_vector(history_steps=history_steps)
+            if obs.shape[0] != input_channels:
+                raise ValueError(
+                    f"Observation channels {obs.shape[0]} != expected {input_channels}. "
+                    "Check action_space_size vs input_channels and board type."
+                )
+            return torch.from_numpy(obs.astype(np.float32, copy=False)).float()
+
         raw_index = 0
         yielded = 0
-        for entry, source_type, source_is_endgame in self._iter_entries():
+        for entry, source_idx in self._iter_entries():
             if not self._entry_matches_split(entry):
                 continue
             # Shard only after confirming the entry belongs to this split.
@@ -172,6 +228,8 @@ class MateInOneIterableDataset(IterableDataset):
                 raw_index += 1
                 continue
             raw_index += 1
+            source = self.sources[source_idx]
+            source_type = source.source_type
 
             if _is_processed_entry(entry, source_type):
                 processed = _extract_processed_entry(entry, source_type)
@@ -191,23 +249,27 @@ class MateInOneIterableDataset(IterableDataset):
                     if action_id is None or action_id < 1 or action_id > action_space_size:
                         continue
                     action_index = action_id - 1
-                obs = board.get_board_vector(history_steps=history_steps)
-                if obs.shape[0] != input_channels:
-                    raise ValueError(
-                        f"Observation channels {obs.shape[0]} != expected {input_channels}. "
-                        "Check action_space_size vs input_channels and board type."
-                    )
-                resolved_source_id = _source_id_from_moves_to_mate(
-                    moves_to_mate, is_endgame=source_is_endgame
+                if moves_to_mate is not None and moves_to_mate > 0:
+                    role = ROLE_ATTACKER if moves_to_mate % 2 == 1 else ROLE_DEFENDER
+                else:
+                    moves_to_mate, role = None, ROLE_UNKNOWN
+                    # Expanded non-mate tactics (_4_build_value_dataset.py) store the ply index.
+                    endgame_ply = entry.get("endgame_ply")
+                    if isinstance(endgame_ply, int) and endgame_ply >= 0:
+                        role = ROLE_ATTACKER if endgame_ply % 2 == 0 else ROLE_DEFENDER
+                source_id = _source_id_from_moves_to_mate(
+                    moves_to_mate, is_endgame=source.is_endgame
                 )
                 yield (
-                    torch.from_numpy(obs.astype(np.float32, copy=False)).float(),
+                    featurize(board),
                     torch.tensor(action_index, dtype=torch.long),
                     torch.tensor(value_target, dtype=torch.float32),
                     torch.tensor(policy_mask, dtype=torch.bool),
-                    resolved_source_id,
+                    source_id,
+                    torch.tensor(self._has_value(source, source_id), dtype=torch.bool),
                     _accepted_actions(board, action_index, moves_to_mate, policy_mask, action_space_size),
                     torch.tensor(-1 if moves_to_mate is None else moves_to_mate, dtype=torch.long),
+                    torch.tensor(role, dtype=torch.long),
                     themes,
                 )
                 yielded += 1
@@ -219,6 +281,8 @@ class MateInOneIterableDataset(IterableDataset):
             if not fen or not moves:
                 continue
             themes = _extract_themes(entry, source_type)
+            # Non-mate tactics have no distance to mate: their plies are not mate plies.
+            is_mate = _is_mate_puzzle(themes)
 
             board = create_board_from_fen(fen, action_space_size)
             parsed_moves: list[chess.Move] = []
@@ -244,24 +308,22 @@ class MateInOneIterableDataset(IterableDataset):
                 if action_id is None or action_id < 1 or action_id > action_space_size:
                     break
                 action_index = action_id - 1
-                obs = board.get_board_vector(history_steps=history_steps)
-                if obs.shape[0] != input_channels:
-                    raise ValueError(
-                        f"Observation channels {obs.shape[0]} != expected {input_channels}. "
-                        "Check action_space_size vs input_channels and board type."
-                    )
                 value_target = 1.0 if ply_index % 2 == 0 else -1.0
-                moves_to_mate = total_plies - ply_index
+                role = ROLE_ATTACKER if ply_index % 2 == 0 else ROLE_DEFENDER
+                moves_to_mate = total_plies - ply_index if is_mate else None
+                source_id = _source_id_from_moves_to_mate(
+                    moves_to_mate, is_endgame=source.is_endgame
+                )
                 yield (
-                    torch.from_numpy(obs.astype(np.float32, copy=False)).float(),
+                    featurize(board),
                     torch.tensor(action_index, dtype=torch.long),
                     torch.tensor(value_target, dtype=torch.float32),
                     torch.tensor(True, dtype=torch.bool),
-                    _source_id_from_moves_to_mate(
-                        moves_to_mate, is_endgame=source_is_endgame
-                    ),
+                    source_id,
+                    torch.tensor(self._has_value(source, source_id), dtype=torch.bool),
                     _accepted_actions(board, action_index, moves_to_mate, True, action_space_size),
-                    torch.tensor(moves_to_mate, dtype=torch.long),
+                    torch.tensor(-1 if moves_to_mate is None else moves_to_mate, dtype=torch.long),
+                    torch.tensor(role, dtype=torch.long),
                     themes,
                 )
                 yielded += 1
@@ -340,6 +402,118 @@ def _accepted_actions(
     accepted = accepted[:MAX_ACCEPTED_ACTIONS]
     accepted += [-1] * (MAX_ACCEPTED_ACTIONS - len(accepted))
     return torch.tensor(accepted, dtype=torch.long)
+
+
+def _is_mate_puzzle(themes: list[str]) -> bool:
+    if not themes:  # untagged sources (e.g. mate_in_one.csv) are mate puzzles
+        return True
+    return any(
+        t == "mate" or t == "minimalMate" or t.startswith("mateIn") for t in themes
+    )
+
+
+def _source_type_for_path(path: str) -> str:
+    lower = path.lower()
+    if lower.endswith(".jsonl"):
+        return "jsonl"
+    if lower.endswith(".json"):
+        return "json"
+    return "csv"
+
+
+def _iter_source(source: DataSource, start: int = 0):
+    """Iterate a source's entries from entry index `start` (skipping is cheap)."""
+    if source.source_type == "csv":
+        return itertools.islice(iter_csv_rows(source.path), start, None)
+    return _iter_json_records(source.path, start, json_array=source.source_type == "json")
+
+
+def _iter_json_records(path: str, start: int, json_array: bool):
+    """One JSON object per line (JSONL, or a JSON array written one entry per line)."""
+    skipped = 0
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or (json_array and line in ("[", "]")):
+                continue
+            if skipped < start:
+                skipped += 1
+                continue
+            if json_array:
+                line = line.rstrip(",")
+            yield json.loads(line)
+
+
+def _count_entries(path: str, source_type: str) -> int:
+    if source_type == "json":
+        return fast_count_json_lines(path)
+    if source_type == "jsonl":
+        return fast_count_jsonl_lines(path)
+    return sum(1 for _ in iter_csv_rows(path))
+
+
+def _estimate_samples_per_entry(path: str, source_type: str, probe: int = 2000) -> float:
+    """Average positions yielded per entry: plies for raw puzzles, 1 for processed rows."""
+    total = 0
+    count = 0
+    for entry in itertools.islice(_iter_source(DataSource(path, source_type, 0, 1.0)), probe):
+        count += 1
+        if _is_processed_entry(entry, source_type):
+            total += 1
+        else:
+            total += len(_extract_fen_and_moves(entry, source_type)[1])
+    return total / count if count else 1.0
+
+
+def _build_sources(data_paths) -> list[DataSource]:
+    """data_paths items are a path string or {path: ..., weight: ...}."""
+    sources = []
+    for item in data_paths:
+        if isinstance(item, str):
+            path, weight = item, None
+        else:
+            path, weight = item["path"], item.get("weight")
+        source_type = _source_type_for_path(path)
+        sources.append(
+            DataSource(
+                path=path,
+                source_type=source_type,
+                n_entries=_count_entries(path, source_type),
+                samples_per_entry=_estimate_samples_per_entry(path, source_type),
+                weight=None if weight is None else float(weight),
+            )
+        )
+    weighted = [s.weight is not None for s in sources]
+    if any(weighted) and not all(weighted):
+        raise ValueError("Give a weight for every entry of supervised.data_paths, or for none.")
+    return sources
+
+
+def _compute_entry_quotas(
+    sources: list[DataSource],
+    epoch_samples: int | None,
+    max_epoch_repeats: float | None,
+) -> list[int]:
+    """Entries to draw from each source per (train) epoch.
+
+    Without weights every source is read once per epoch. With weights, a source
+    gets weight/sum(weights) of `epoch_samples` training positions (default:
+    all positions once), capped at `max_epoch_repeats` passes over the source.
+    """
+    if sources and sources[0].weight is None:
+        return [s.n_entries for s in sources]
+    total_weight = sum(s.weight for s in sources)
+    if total_weight <= 0:
+        raise ValueError("supervised.data_paths weights must sum to a positive value.")
+    if not epoch_samples:
+        epoch_samples = sum(s.n_entries * s.samples_per_entry for s in sources)
+    quotas = []
+    for s in sources:
+        quota = round(s.weight / total_weight * epoch_samples / max(s.samples_per_entry, 1e-9))
+        if max_epoch_repeats:
+            quota = min(quota, math.ceil(max_epoch_repeats * s.n_entries))
+        quotas.append(int(quota))
+    return quotas
 
 
 def _extract_moves_list(moves_field):
@@ -743,7 +917,7 @@ def _policy_loss(
     logits: torch.Tensor,
     target: torch.Tensor,
     policy_mask: torch.Tensor,
-    moves_to_mate: torch.Tensor,
+    role: torch.Tensor,
     defender_weight: float,
 ):
     """Weighted CE over policy-masked samples; defender plies get `defender_weight`.
@@ -753,7 +927,7 @@ def _policy_loss(
     per_sample = F.cross_entropy(logits.float(), target, reduction="none")
     weights = policy_mask.float()
     if defender_weight != 1.0:
-        is_defender = (moves_to_mate > 0) & (moves_to_mate % 2 == 0)
+        is_defender = role == ROLE_DEFENDER
         weights = torch.where(is_defender, weights * defender_weight, weights)
     denom = weights.sum()
     if denom.item() > 0:
@@ -869,51 +1043,45 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
     else:
         device = select_device(supervised_cfg.device or "auto")
 
-    source_labels = ["m1", "m2", "m3", "m4", "m5", "m6plus", "endgame"]
+    source_labels = list(SOURCE_LABELS)
     num_sources = len(source_labels)
     skip_value_sources = {s for s in supervised_cfg.skip_value_sources if s}
-    skip_value_source_ids = {
-        idx
-        for idx, label in enumerate(source_labels)
-        if label in skip_value_sources
-    }
-    skip_value_ids_tensor = None
-    if skip_value_source_ids:
-        skip_value_ids_tensor = torch.tensor(
-            sorted(skip_value_source_ids), device=device, dtype=torch.long
-        )
     per_source_train_loss_history = {label: [] for label in source_labels}
     per_source_train_acc_history = {label: [] for label in source_labels}
     per_source_val_loss_history = {label: [] for label in source_labels}
     per_source_val_acc_history = {label: [] for label in source_labels}
 
-    total_rows = None
-    json_only = True
+    # Every rank builds the same source list (line counts are deterministic).
+    data_sources = _build_sources(supervised_cfg.data_paths)
+    entry_quotas = _compute_entry_quotas(
+        data_sources,
+        supervised_cfg.get("epoch_samples"),
+        supervised_cfg.get("max_epoch_repeats"),
+    )
+    val_split = float(supervised_cfg.val_split)
+    train_fraction = 1.0 - min(max(val_split, 0.0), 1.0)
+    train_samples_per_source = [
+        q * s.samples_per_entry * train_fraction for s, q in zip(data_sources, entry_quotas)
+    ]
+    total_train_samples = sum(train_samples_per_source)
     if is_main:
-        total_rows = 0
-        print("Total lines | Data lines | Invalid | Filename")
-        for data_path in supervised_cfg.data_paths:
-            lower_path = data_path.lower()
-            if lower_path.endswith(".json"):
-                data_lines = fast_count_json_lines(data_path)
-                total_lines = data_lines + 2
-                print(f"{total_lines} | {data_lines} | N/A | {os.path.basename(data_path)}")
-                total_rows += data_lines
-            elif lower_path.endswith(".jsonl"):
-                data_lines = fast_count_jsonl_lines(data_path)
-                total_lines = data_lines
-                print(f"{total_lines} | {data_lines} | N/A | {os.path.basename(data_path)}")
-                total_rows += data_lines
-            else:
-                json_only = False
-        if not json_only:
-            total_rows = None
-    if ddp_enabled:
-        total_rows_tensor = torch.tensor(
-            -1 if total_rows is None else total_rows, device=device, dtype=torch.long
+        print(
+            f"{'source':55s} {'entries':>9s} {'pos/entry':>9s} {'weight':>7s} "
+            f"{'epoch entries':>13s} {'passes':>6s} {'share':>6s} value"
         )
-        dist.broadcast(total_rows_tensor, src=0)
-        total_rows = None if total_rows_tensor.item() < 0 else int(total_rows_tensor.item())
+        for s, q, n_samples in zip(data_sources, entry_quotas, train_samples_per_source):
+            weight = "-" if s.weight is None else f"{s.weight:.3f}"
+            passes = q / s.n_entries if s.n_entries else 0.0
+            share = n_samples / total_train_samples * 100 if total_train_samples else 0.0
+            value = "skip" if s.stem in skip_value_sources else "train"
+            print(
+                f"{os.path.basename(s.path):55s} {s.n_entries:9d} {s.samples_per_entry:9.2f} "
+                f"{weight:>7s} {q:13d} {passes:6.2f} {share:5.1f}% {value}"
+            )
+        print(
+            "(share = fraction of training positions per epoch; passes = epoch entries / source size; "
+            "value=skip applies to whole files, bucket labels in skip_value_sources skip by bucket)"
+        )
 
     batch_size = supervised_cfg.batch_size
     val_batch_size = supervised_cfg.val_batch_size if supervised_cfg.val_batch_size is not None else batch_size
@@ -926,7 +1094,7 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
         cfg.network.value_dropout = float(supervised_cfg.value_dropout)
     train_dataset = MateInOneIterableDataset(
         cfg,
-        supervised_cfg.data_paths,
+        data_sources,
         split="train",
         val_split=supervised_cfg.val_split,
         seed=supervised_cfg.seed,
@@ -935,16 +1103,19 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
         world_size=world_size,
         entry_shuffle_buffer=supervised_cfg.get("entry_shuffle_buffer", 0),
         sample_shuffle_buffer=supervised_cfg.get("sample_shuffle_buffer", 0),
+        entry_quotas=entry_quotas,
+        skip_value_sources=skip_value_sources,
     )
     val_dataset = MateInOneIterableDataset(
         cfg,
-        supervised_cfg.data_paths,
+        data_sources,
         split="val",
         val_split=supervised_cfg.val_split,
         seed=supervised_cfg.seed,
         max_rows=supervised_cfg.max_rows,
         rank=rank,
         world_size=world_size,
+        skip_value_sources=skip_value_sources,
     )
     train_loader = DataLoader(
         train_dataset,
@@ -1123,7 +1294,7 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
         max_rows_label = (
             supervised_cfg.max_rows if supervised_cfg.max_rows is not None else "all"
         )
-        joined_paths = ", ".join(supervised_cfg.data_paths)
+        joined_paths = ", ".join(os.path.basename(s.path) for s in data_sources)
         print(f"Streaming data from {joined_paths} (max_rows={max_rows_label}).")
         print(
             f"Split: val={supervised_cfg.val_split:.2f} | seed={supervised_cfg.seed}"
@@ -1159,27 +1330,19 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
         amp_device, enabled=supervised_cfg.amp and device.type == "cuda"
     )
 
-    train_total = None
-    val_total = None
-    if total_rows is not None:
-        effective_rows = total_rows
-        if supervised_cfg.max_rows is not None:
-            effective_rows = min(effective_rows, supervised_cfg.max_rows)
-        if supervised_cfg.val_split <= 0:
-            val_count = 0
-        elif supervised_cfg.val_split >= 1:
-            val_count = effective_rows
-        else:
-            val_count = int(effective_rows * supervised_cfg.val_split)
-        train_count = max(effective_rows - val_count, 0)
-    else:
-        train_count = count_dataset_entries(train_dataset)
-        val_count = count_dataset_entries(val_dataset)
+    # Position counts are estimates (positions per entry are sampled from each file's head).
+    train_count = int(total_train_samples)
+    val_count = int(
+        sum(s.n_entries * s.samples_per_entry for s in data_sources) * min(max(val_split, 0.0), 1.0)
+    )
+    if supervised_cfg.max_rows is not None:
+        train_count = min(train_count, supervised_cfg.max_rows)
+        val_count = min(val_count, supervised_cfg.max_rows)
     train_total = math.ceil(train_count / batch_size) if train_count else 0
     val_total = math.ceil(val_count / val_batch_size) if val_count else 0
     if is_main:
-        print(f"Total data entries | train={train_count} | val={val_count}")
-        print(f"Total batches      | train={train_total} | val={val_total}")
+        print(f"Estimated positions | train={train_count} | val={val_count}")
+        print(f"Estimated batches   | train={train_total} | val={val_total}")
 
     progress_columns = (
         TextColumn("[progress.description]{task.description}"),
@@ -1273,7 +1436,7 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
             train_dataset.set_epoch(epoch)
             current_lr = optimizer.param_groups[0]["lr"]
             batch_idx = 0
-            for obs, target, value_target, policy_mask, source_ids, accepted, mtm, themes in train_loader:
+            for obs, target, value_target, policy_mask, source_ids, has_value, accepted, mtm, role, themes in train_loader:
                 batch_idx += 1
                 obs = obs.to(device)
                 target = target.to(device)
@@ -1282,22 +1445,20 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                 source_ids = source_ids.to(device)
                 accepted = accepted.to(device)
                 mtm = mtm.to(device)
+                role = role.to(device)
+                has_value = has_value.to(device)
                 optimizer.zero_grad()
                 with autocast(amp_device, enabled=amp_enabled):
                     logits, value = model(obs)
                     value = value.view(-1)
-                    if skip_value_ids_tensor is not None:
-                        value_mask = ~torch.isin(source_ids, skip_value_ids_tensor)
-                        if value_mask.any():
-                            value_loss = F.mse_loss(value[value_mask], value_target[value_mask])
-                        else:
-                            value_loss = torch.tensor(0.0, device=device)
+                    value_mask = has_value
+                    if value_mask.any():
+                        value_loss = F.mse_loss(value[value_mask], value_target[value_mask])
                     else:
-                        value_mask = None
-                        value_loss = F.mse_loss(value, value_target)
+                        value_loss = torch.tensor(0.0, device=device)
                     if policy_mask.any():
                         policy_loss, per_sample_loss = _policy_loss(
-                            logits, target, policy_mask, mtm, defender_weight
+                            logits, target, policy_mask, role, defender_weight
                         )
                     else:
                         policy_loss = torch.tensor(0.0, device=device)
@@ -1314,13 +1475,9 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                 batch_size = obs.size(0)
                 total_loss += loss.item() * batch_size
                 total_samples += batch_size
-                if value_mask is None:
-                    value_loss_sum += value_loss.item() * batch_size
-                    value_samples += batch_size
-                else:
-                    masked_count = value_mask.sum().item()
-                    value_loss_sum += value_loss.item() * masked_count
-                    value_samples += masked_count
+                masked_count = value_mask.sum().item()
+                value_loss_sum += value_loss.item() * masked_count
+                value_samples += masked_count
                 preds = torch.argmax(logits, dim=1)
                 _update_mate_stats(train_mate_stats, preds, target, accepted, policy_mask, mtm)
                 if policy_mask.any():
@@ -1423,7 +1580,7 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
             val_per_source_loss_sum = [0.0 for _ in range(num_sources)]
             val_mate_stats = dict.fromkeys(MATE_STAT_KEYS, 0)
             with torch.no_grad():
-                for obs, target, value_target, policy_mask, source_ids, accepted, mtm, themes in val_loader:
+                for obs, target, value_target, policy_mask, source_ids, has_value, accepted, mtm, role, themes in val_loader:
                     obs = obs.to(device)
                     target = target.to(device)
                     value_target = value_target.to(device)
@@ -1431,23 +1588,21 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                     source_ids = source_ids.to(device)
                     accepted = accepted.to(device)
                     mtm = mtm.to(device)
+                    role = role.to(device)
+                    has_value = has_value.to(device)
                     with autocast(amp_device, enabled=amp_enabled):
                         logits, value = model(obs)
                         value = value.view(-1)
-                        if skip_value_ids_tensor is not None:
-                            value_mask = ~torch.isin(source_ids, skip_value_ids_tensor)
-                            if value_mask.any():
-                                value_loss = F.mse_loss(
-                                    value[value_mask], value_target[value_mask]
-                                )
-                            else:
-                                value_loss = torch.tensor(0.0, device=device)
+                        value_mask = has_value
+                        if value_mask.any():
+                            value_loss = F.mse_loss(
+                                value[value_mask], value_target[value_mask]
+                            )
                         else:
-                            value_mask = None
-                            value_loss = F.mse_loss(value, value_target)
+                            value_loss = torch.tensor(0.0, device=device)
                         if policy_mask.any():
                             policy_loss, per_sample_loss = _policy_loss(
-                                logits, target, policy_mask, mtm, defender_weight
+                                logits, target, policy_mask, role, defender_weight
                             )
                         else:
                             policy_loss = torch.tensor(0.0, device=device)
@@ -1456,13 +1611,9 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                     batch_size = obs.size(0)
                     val_loss += loss.item() * batch_size
                     val_loss_samples += batch_size
-                    if value_mask is None:
-                        val_value_loss_sum += value_loss.item() * batch_size
-                        val_value_samples += batch_size
-                    else:
-                        masked_count = value_mask.sum().item()
-                        val_value_loss_sum += value_loss.item() * masked_count
-                        val_value_samples += masked_count
+                    masked_count = value_mask.sum().item()
+                    val_value_loss_sum += value_loss.item() * masked_count
+                    val_value_samples += masked_count
                     preds = torch.argmax(logits, dim=1)
                     _update_mate_stats(val_mate_stats, preds, target, accepted, policy_mask, mtm)
                     if policy_mask.any():
