@@ -42,7 +42,7 @@ class SupervisedConfig:
             "data/endgame_without_mate_flipped.json",
         ]
     )
-    epochs: int = 10
+    epochs: int = 100  # upper bound; max_time usually ends the run
     batch_size: int = 64
     val_batch_size: Optional[int] = None  # Validation batch size; if None, uses batch_size
     learning_rate: float = 1e-4
@@ -57,10 +57,10 @@ class SupervisedConfig:
     skip_value_sources: List[str] = field(
         default_factory=lambda: ["endgame_without_mate_flipped"]
     )
-    val_split: float = 0.1
+    val_split: float = 0.05
     seed: int = 1337
-    early_stop_patience: int = 10
-    lr_patience: int = 3
+    early_stop_patience: int = 20
+    lr_patience: int = 4
     lr_factor: float = 0.5
     resume: Optional[str] = None
     # On resume, reset LR/weight decay to this config, recreate the LR scheduler and

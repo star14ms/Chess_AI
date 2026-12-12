@@ -27,7 +27,7 @@ supervised:
     - {path: "${hydra:runtime.cwd}/data/minimal_endgames_value.jsonl", weight: 0.05}
   epoch_samples: 5000000 # training positions per epoch; null = every position once
   max_epoch_repeats: 4 # cap on passes over one source per epoch (small files like mate_in_5)
-  epochs: 10
+  epochs: 100 # upper bound only; max_time usually ends the run. Must exceed the resumed epoch.
   batch_size: 128
   val_batch_size: null  # If null, uses batch_size. Set to e.g. 512 for faster validation.
   learning_rate: 1e-4
@@ -42,10 +42,10 @@ supervised:
   skip_value_sources: # file stems (or bucket labels m1..m6plus/endgame) excluded from the value loss
     - endgame_without_mate_flipped # non-mate tactics: ±1 by ply parity is not a real outcome
     - endgame_without_mate_flipped_expanded # same data, processed by download/_4_build_value_dataset.py
-  val_split: 0.1
+  val_split: 0.05 # keep fixed for a run: changing it moves puzzles between train and val
   seed: 1337
-  early_stop_patience: 10
-  lr_patience: 2
+  early_stop_patience: 20 # epochs (~5M positions each)
+  lr_patience: 4 # epochs without val-loss improvement before lr *= lr_factor
   lr_factor: 0.1
   resume: null
   resume_reset_training_state: false # true: reset lr/scheduler/best_val_loss/patience on resume (e.g. after changing data_paths)
