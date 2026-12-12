@@ -31,8 +31,8 @@ supervised:
   batch_size: 128
   val_batch_size: null  # If null, uses batch_size. Set to e.g. 512 for faster validation.
   learning_rate: 1e-4
-  policy_dropout: 0.25
-  value_dropout: 0.25
+  policy_dropout: 0.0 # AlphaZero uses no dropout
+  value_dropout: 0.0 # AlphaZero uses no dropout
   weight_decay: 1e-2
   checkpoint_dir: null # If null, set to Hydra's run dir in main(); default for non-Hydra runs
   save_every: 1

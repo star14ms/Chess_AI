@@ -32,6 +32,8 @@ def create_chess_network(cfg, device) -> nn.Module:
             policy_dropout=getattr(cfg.network, "policy_dropout", 0.0),
             value_dropout=getattr(cfg.network, "value_dropout", 0.0),
             conv_dropout=getattr(cfg.network, "conv_dropout", 0.0),
+            policy_head_type=cfg.network.get("policy_head_type", "conv"),
+            policy_conv_channels=cfg.network.get("policy_conv_channels"),
         ).to(device)
     else:
         network = ChessNetwork(

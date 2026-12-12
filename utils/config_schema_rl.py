@@ -16,7 +16,12 @@ class NetworkConfig:
     action_space_size: int = 4672  # 1700 or 4672 - controls which action space and board class to use
     num_pieces: int = 32  # Standard number of pieces
     value_head_hidden_size: int = 256
-    policy_linear_out_features: Optional[List[int]] = field(default_factory=lambda: [4672])
+    policy_linear_out_features: Optional[List[int]] = field(default_factory=lambda: [4672])  # fc head only
+    # "conv": AlphaZero chess head (3x3 conv block -> 1x1 conv to 73 move planes, no FC).
+    # "fc": AlphaGo Zero head (1x1 conv to policy_conv_channels planes -> FC). Old checkpoints use "fc".
+    policy_head_type: str = "conv"
+    # conv: hidden channels of the 3x3 block (null = body channels); fc: compressed planes (null = 2).
+    policy_conv_channels: Optional[int] = None
     conv_bias: bool = False  # Whether to use bias in convolutional layers
     batch_norm_eps: float = 1e-5  # Epsilon for BatchNorm2d (1e-5 default). Use 1e-4 or 1e-3 for TPU stability.
     policy_dropout: float = 0.0

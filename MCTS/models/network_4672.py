@@ -12,13 +12,14 @@ from chess_gym.chess_custom import LegacyChessBoard
 # Default values based on common AlphaZero implementations for chess
 DEFAULT_INPUT_CHANNELS = 119  # 8-step AlphaZero history (112) + 7 meta planes for Legacy board
 DEFAULT_BOARD_SIZE = 8
-DEFAULT_NUM_RESIDUAL_LAYERS = 40
-DEFAULT_INITIAL_CONV_BLOCK_OUT_CHANNELS = [128]
-DEFAULT_RESIDUAL_BLOCKS_OUT_CHANNELS = [[128]] * DEFAULT_NUM_RESIDUAL_LAYERS
+DEFAULT_NUM_RESIDUAL_LAYERS = 19  # AlphaZero chess (AlphaGo Zero used 20/40)
+DEFAULT_INITIAL_CONV_BLOCK_OUT_CHANNELS = [256]
+DEFAULT_RESIDUAL_BLOCKS_OUT_CHANNELS = [[256]] * DEFAULT_NUM_RESIDUAL_LAYERS
 DEFAULT_ACTION_SPACE = 4672 # User-specified action space size
 DEFAULT_NUM_PIECES = 32
-DEFAULT_VALUE_HIDDEN_SIZE = 512
+DEFAULT_VALUE_HIDDEN_SIZE = 256  # AlphaZero: 1x1 conv (1 filter) -> FC 256 -> FC 1 -> tanh
 DEFAULT_POLICY_LINEAR_OUT_FEATURES = [4672]
+DEFAULT_POLICY_HEAD_TYPE = "conv"  # "conv" (AlphaZero, 73 planes) or "fc" (AlphaGo Zero)
 
 
 class ConvBlock(nn.Module):
@@ -106,10 +107,14 @@ class ConvBody(nn.Module):
 
 # --- Policy Head Module ---
 class PolicyHead(nn.Module):
-    """Calculates policy logits from the final convolutional features.
+    """Policy logits from the final convolutional features.
 
-    Supports either a single 1x1 conv reduction (legacy) or a configurable
-    stack of residual convolutional blocks defined by channel lists.
+    head_type="conv" (AlphaZero chess): a 3x3 conv block, then a 1x1 conv to
+        P = action_space_size / (H*W) move planes (73 for chess). Logits are laid
+        out square-major, index = (rank * W + file) * P + plane, which is the
+        4672 action-id order (from_square * 73 + move type).
+    head_type="fc" (AlphaGo Zero): a 1x1 conv block to `conv_channels` planes
+        (default 2), flattened, then fully connected layers to the action space.
     """
     def __init__(self,
                  in_channels: int,
@@ -119,41 +124,58 @@ class PolicyHead(nn.Module):
                  linear_out_features: list = DEFAULT_POLICY_LINEAR_OUT_FEATURES,
                  conv_bias: bool = False,
                  dropout: float = 0.0,
-                 bn_eps: float = 1e-5):
+                 bn_eps: float = 1e-5,
+                 head_type: str = DEFAULT_POLICY_HEAD_TYPE,
+                 conv_channels: int | None = None):
         super().__init__()
-        # Default to [64] if not provided or empty
-        self.use_residual_stack = True
         self.vec_height = vec_height
         self.vec_width = vec_width
         self.action_space_size = action_space_size
-        
-        # Residual conv stack for policy head
-        final_channels = 2
-        self.conv = ConvBlock(in_channels, final_channels, kernel_size=1, padding=0, conv_bias=conv_bias, bn_eps=bn_eps)
+        self.head_type = head_type
 
-        # Build fully connected stack after conv features using provided out_features
-        in_features = final_channels * vec_height * vec_width
-        if not all(isinstance(f, int) and f > 0 for f in linear_out_features):
-            raise ValueError(f"All elements of linear_out_features must be positive integers: {linear_out_features}")
-        if linear_out_features[-1] != action_space_size:
-            raise ValueError(f"The last out_features ({linear_out_features[-1]}) must equal action_space_size ({action_space_size})")
-        layers = []
-        layers.append(nn.Flatten())
-        layers.append(nn.Dropout(p=dropout))  # Always defined for consistent architecture; p=0 is no-op
-        prev_features = in_features
-        for idx, out_features in enumerate(linear_out_features):
-            layers.append(nn.Linear(prev_features, out_features))
-            # Add ReLU between layers, but not after the final output to action space
-            if idx < len(linear_out_features) - 1:
-                layers.append(nn.ReLU(inplace=True))
-                layers.append(nn.Dropout(p=dropout))  # Always defined; p=0 is no-op
-            prev_features = out_features
-        self.fc = nn.Sequential(*layers)
+        if head_type == "conv":
+            squares = vec_height * vec_width
+            if action_space_size % squares != 0:
+                raise ValueError(
+                    f"policy_head_type=conv needs action_space_size ({action_space_size}) "
+                    f"divisible by board squares ({squares})"
+                )
+            self.num_planes = action_space_size // squares
+            hidden = conv_channels or in_channels
+            self.conv = ConvBlock(in_channels, hidden, kernel_size=3, padding=1, conv_bias=conv_bias, bn_eps=bn_eps)
+            self.dropout = nn.Dropout(p=dropout)  # p=0 is a no-op
+            self.out_conv = nn.Conv2d(hidden, self.num_planes, kernel_size=1, padding=0, bias=True)
+        elif head_type == "fc":
+            final_channels = conv_channels or 2
+            self.conv = ConvBlock(in_channels, final_channels, kernel_size=1, padding=0, conv_bias=conv_bias, bn_eps=bn_eps)
+
+            # Build fully connected stack after conv features using provided out_features
+            in_features = final_channels * vec_height * vec_width
+            if not all(isinstance(f, int) and f > 0 for f in linear_out_features):
+                raise ValueError(f"All elements of linear_out_features must be positive integers: {linear_out_features}")
+            if linear_out_features[-1] != action_space_size:
+                raise ValueError(f"The last out_features ({linear_out_features[-1]}) must equal action_space_size ({action_space_size})")
+            layers = []
+            layers.append(nn.Flatten())
+            layers.append(nn.Dropout(p=dropout))  # Always defined for consistent architecture; p=0 is no-op
+            prev_features = in_features
+            for idx, out_features in enumerate(linear_out_features):
+                layers.append(nn.Linear(prev_features, out_features))
+                # Add ReLU between layers, but not after the final output to action space
+                if idx < len(linear_out_features) - 1:
+                    layers.append(nn.ReLU(inplace=True))
+                    layers.append(nn.Dropout(p=dropout))  # Always defined; p=0 is no-op
+                prev_features = out_features
+            self.fc = nn.Sequential(*layers)
+        else:
+            raise ValueError(f"Unknown policy_head_type: {head_type!r} (expected 'conv' or 'fc')")
 
     def forward(self, conv_features: torch.Tensor) -> torch.Tensor:
         x = self.conv(conv_features)
-        policy_logits = self.fc(x)
-        return policy_logits
+        if self.head_type == "fc":
+            return self.fc(x)
+        x = self.out_conv(self.dropout(x))  # (N, P, H, W)
+        return x.permute(0, 2, 3, 1).reshape(x.size(0), -1)  # (N, H*W*P), square-major
 
 # --- Value Head Module ---
 class ValueHead(nn.Module):
@@ -215,6 +237,8 @@ class ChessNetwork4672(nn.Module):
                  policy_dropout: float = 0.0,
                  value_dropout: float = 0.0,
                  conv_dropout: float = 0.0,
+                 policy_head_type: str = DEFAULT_POLICY_HEAD_TYPE,
+                 policy_conv_channels: int | None = None,
                 ):
         super().__init__()
         self.board_height = board_size
@@ -245,6 +269,8 @@ class ChessNetwork4672(nn.Module):
             conv_bias=conv_bias,
             dropout=policy_dropout,
             bn_eps=batch_norm_eps,
+            head_type=policy_head_type,
+            conv_channels=policy_conv_channels,
         )
         self.value_head = ValueHead(
             self.final_conv_channels,
@@ -301,6 +327,8 @@ def test_network(cfg: DictConfig):
         value_head_hidden_size=cfg.network.value_head_hidden_size,
         policy_linear_out_features=cfg.network.policy_linear_out_features,
         conv_bias=cfg.network.conv_bias,
+        policy_head_type=cfg.network.get("policy_head_type", DEFAULT_POLICY_HEAD_TYPE),
+        policy_conv_channels=cfg.network.get("policy_conv_channels"),
     )
     print("Network Initialized.")
     print(f"Using: num_residual_layers={network.num_residual_layers}, final_conv_channels={network.final_conv_channels}, action_space={network.action_space_size}")

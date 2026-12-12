@@ -46,8 +46,8 @@ class SupervisedConfig:
     batch_size: int = 64
     val_batch_size: Optional[int] = None  # Validation batch size; if None, uses batch_size
     learning_rate: float = 1e-4
-    policy_dropout: Optional[float] = 0.25
-    value_dropout: Optional[float] = 0.25
+    policy_dropout: Optional[float] = 0.0  # AlphaZero uses no dropout
+    value_dropout: Optional[float] = 0.0
     weight_decay: Optional[float] = 1e-2
     checkpoint_dir: Optional[str] = None  # If null, set to Hydra output_dir in main()
     save_every: int = 1
