@@ -1208,6 +1208,15 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
         train_accs = list(resume_data.get("train_accs", train_accs))
         val_losses = list(resume_data.get("val_losses", val_losses))
         val_accs = list(resume_data.get("val_accs", val_accs))
+        if train_losses and len(train_losses) < start_epoch - 1:
+            # Final checkpoints written before the fix stored the requested total
+            # (supervised.epochs) instead of the last completed epoch.
+            if is_main:
+                print(
+                    f"Checkpoint epoch={start_epoch - 1} but history has {len(train_losses)} epochs; "
+                    f"resuming from epoch {len(train_losses) + 1}."
+                )
+            start_epoch = len(train_losses) + 1
         resume_per_source_train_loss = resume_data.get("per_source_train_loss")
         resume_per_source_train_acc = resume_data.get("per_source_train_acc")
         resume_per_source_val_loss = resume_data.get("per_source_val_loss")
@@ -1926,7 +1935,7 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
             final_path,
             model_ref,
             optimizer,
-            supervised_cfg.epochs,
+            epoch,  # last completed epoch (not the requested total), so resume continues from here
             cfg,
             scheduler=scheduler,
             best_val_loss=best_val_loss,
