@@ -922,7 +922,7 @@ def _policy_loss(
 ):
     """Weighted CE over policy-masked samples; defender plies get `defender_weight`.
 
-    Returns (loss, per_sample_loss restricted to policy_mask samples).
+    Returns (loss, per_sample_loss over the whole batch).
     """
     per_sample = F.cross_entropy(logits.float(), target, reduction="none")
     weights = policy_mask.float()
@@ -934,7 +934,24 @@ def _policy_loss(
         loss = (per_sample * weights).sum() / denom
     else:
         loss = per_sample.sum() * 0.0
-    return loss, per_sample[policy_mask]
+    return loss, per_sample
+
+
+def _scored_mask(policy_mask: torch.Tensor, role: torch.Tensor, defender_weight: float) -> torch.Tensor:
+    """Samples counted in accuracy / per-source metrics: policy targets that carry loss weight.
+
+    With defender_policy_weight=0 the defender plies are not trained, so scoring them
+    would only add noise to the accuracy curves (they are reported separately as
+    "defender exact" in the mate metrics).
+    """
+    if defender_weight > 0:
+        return policy_mask
+    return policy_mask & (role != ROLE_DEFENDER)
+
+
+def _accepted_correct(preds: torch.Tensor, accepted: torch.Tensor) -> torch.Tensor:
+    """Prediction matches any accepted move (label, or any legal mate on the mating ply)."""
+    return (accepted == preds.unsqueeze(1)).any(dim=1)
 
 
 def _update_mate_stats(
@@ -1480,30 +1497,28 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                 value_samples += masked_count
                 preds = torch.argmax(logits, dim=1)
                 _update_mate_stats(train_mate_stats, preds, target, accepted, policy_mask, mtm)
-                if policy_mask.any():
-                    policy_preds = preds[policy_mask]
-                    policy_target = target[policy_mask]
-                    policy_source_ids = source_ids[policy_mask]
-                    correct += (policy_preds == policy_target).sum().item()
-                    total += policy_target.numel()
-                    policy_loss_sum += policy_loss.item() * policy_target.numel()
-                    policy_samples += policy_target.numel()
+                score_mask = _scored_mask(policy_mask, role, defender_weight)
+                if score_mask.any():
+                    sample_correct = _accepted_correct(preds, accepted)[score_mask]
+                    policy_source_ids = source_ids[score_mask]
+                    scored_loss = per_sample_loss[score_mask] if per_sample_loss is not None else None
+                    n_scored = int(score_mask.sum().item())
+                    correct += sample_correct.sum().item()
+                    total += n_scored
+                    policy_loss_sum += policy_loss.item() * n_scored
+                    policy_samples += n_scored
                     for source_idx in range(num_sources):
                         mask = policy_source_ids == source_idx
                         count = mask.sum().item()
                         if count:
                             per_source_total[source_idx] += count
-                            per_source_correct[source_idx] += (
-                                policy_preds[mask] == policy_target[mask]
-                            ).sum().item()
-                            if per_sample_loss is not None:
-                                per_source_loss_sum[source_idx] += per_sample_loss[
-                                    mask
-                                ].sum().item()
-                if collect_theme_stats and policy_mask.any():
-                    policy_mask_cpu = policy_mask.detach().cpu().tolist()
-                    policy_themes = [t for t, keep in zip(themes, policy_mask_cpu) if keep]
-                    correct_batch = (preds[policy_mask] == target[policy_mask]).detach().cpu().tolist()
+                            per_source_correct[source_idx] += sample_correct[mask].sum().item()
+                            if scored_loss is not None:
+                                per_source_loss_sum[source_idx] += scored_loss[mask].sum().item()
+                if collect_theme_stats and score_mask.any():
+                    score_mask_cpu = score_mask.detach().cpu().tolist()
+                    policy_themes = [t for t, keep in zip(themes, score_mask_cpu) if keep]
+                    correct_batch = sample_correct.detach().cpu().tolist()
                     _update_theme_stats(train_theme_stats, policy_themes, correct_batch)
                 avg_loss = total_loss / max(total_samples, 1)
                 avg_policy_loss = policy_loss_sum / max(policy_samples, 1)
@@ -1616,30 +1631,28 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                     val_value_samples += masked_count
                     preds = torch.argmax(logits, dim=1)
                     _update_mate_stats(val_mate_stats, preds, target, accepted, policy_mask, mtm)
-                    if policy_mask.any():
-                        policy_preds = preds[policy_mask]
-                        policy_target = target[policy_mask]
-                        policy_source_ids = source_ids[policy_mask]
-                        val_correct += (policy_preds == policy_target).sum().item()
-                        val_samples += policy_target.numel()
-                        val_policy_loss_sum += policy_loss.item() * policy_target.numel()
-                        val_policy_samples += policy_target.numel()
+                    score_mask = _scored_mask(policy_mask, role, defender_weight)
+                    if score_mask.any():
+                        sample_correct = _accepted_correct(preds, accepted)[score_mask]
+                        policy_source_ids = source_ids[score_mask]
+                        scored_loss = per_sample_loss[score_mask] if per_sample_loss is not None else None
+                        n_scored = int(score_mask.sum().item())
+                        val_correct += sample_correct.sum().item()
+                        val_samples += n_scored
+                        val_policy_loss_sum += policy_loss.item() * n_scored
+                        val_policy_samples += n_scored
                         for source_idx in range(num_sources):
                             mask = policy_source_ids == source_idx
                             count = mask.sum().item()
                             if count:
                                 val_per_source_total[source_idx] += count
-                                val_per_source_correct[source_idx] += (
-                                    policy_preds[mask] == policy_target[mask]
-                                ).sum().item()
-                                if per_sample_loss is not None:
-                                    val_per_source_loss_sum[source_idx] += per_sample_loss[
-                                        mask
-                                    ].sum().item()
-                    if collect_theme_stats and policy_mask.any():
-                        policy_mask_cpu = policy_mask.detach().cpu().tolist()
-                        policy_themes = [t for t, keep in zip(themes, policy_mask_cpu) if keep]
-                        correct_batch = (preds[policy_mask] == target[policy_mask]).detach().cpu().tolist()
+                                val_per_source_correct[source_idx] += sample_correct[mask].sum().item()
+                                if scored_loss is not None:
+                                    val_per_source_loss_sum[source_idx] += scored_loss[mask].sum().item()
+                    if collect_theme_stats and score_mask.any():
+                        score_mask_cpu = score_mask.detach().cpu().tolist()
+                        policy_themes = [t for t, keep in zip(themes, score_mask_cpu) if keep]
+                        correct_batch = sample_correct.detach().cpu().tolist()
                         _update_theme_stats(val_theme_stats, policy_themes, correct_batch)
                     val_avg_loss = val_loss / max(val_loss_samples, 1)
                     val_avg_policy_loss = val_policy_loss_sum / max(val_policy_samples, 1)
