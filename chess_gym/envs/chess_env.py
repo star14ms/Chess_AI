@@ -185,6 +185,10 @@ class MoveSpace(spaces.Space):
 
     def _move_to_action(self, move: chess.Move, return_id: bool = False) -> Union[np.ndarray, int]:
         if return_id:
+            if self.action_space_size == 4672 and hasattr(self.board, "move_to_action_id"):
+                # Single source of truth for the (side-to-move relative) 4672 encoding.
+                action_id = self.board.move_to_action_id(move)
+                return -1 if action_id is None else action_id
             if self.action_space_size == 4672:
                 start_sq = move.from_square
                 end_sq = move.to_square

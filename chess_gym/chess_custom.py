@@ -356,12 +356,24 @@ class LegacyChessBoard(BaseChessBoard):
         if 0 <= id_0_15 <= 15:
             board_vector[10 + id_0_15, rank, file] = 1
 
+    @staticmethod
+    def _mirror_move(move: chess.Move) -> chess.Move:
+        return chess.Move(
+            chess.square_mirror(move.from_square),
+            chess.square_mirror(move.to_square),
+            promotion=move.promotion,
+            drop=move.drop,
+        )
+
     def action_id_to_move(self, action_id: int) -> Optional[chess.Move]:
         """
         Finds the legal chess.Move for an action ID in the 4672 action space.
 
+        Action IDs are relative to the side to move (AlphaZero): when Black is to
+        move the board is seen from Black's side, so ranks are mirrored.
+
         Args:
-            action_id: The absolute action ID (1-based, 1-4672).
+            action_id: The action ID (1-based, 1-4672).
 
         Returns:
             The corresponding chess.Move if legal and found, otherwise None.
@@ -370,59 +382,39 @@ class LegacyChessBoard(BaseChessBoard):
             logging.warning(f"Legacy ID to Move: action_id {action_id} is outside expected range (1-4672).")
             return None
 
-        # Get all legal moves
         for move in self.legal_moves:
-            # Create piece instance map for current board state
-            piece_instance_map = create_piece_instance_map_4672(self)
-            
-            # Get piece details from the map
-            piece_details = piece_instance_map.get(move.from_square)
-            if piece_details is None:
-                continue
-                
-            color, piece_type, instance_index = piece_details
-            
-            # Calculate action ID for this move
-            calculated_id = get_action_id_for_piece_abs_4672(
-                move.uci(), color, piece_type, instance_index
-            )
-            
-            if calculated_id == action_id:
+            if self.move_to_action_id(move) == action_id:
                 return move
 
-        # If we get here, the action_id doesn't correspond to any legal move
         logging.warning(f"Legacy ID to Move: action_id {action_id} does not correspond to any legal move.")
         return None
 
     def move_to_action_id(self, move: chess.Move) -> Optional[int]:
         """
-        Calculates the absolute action ID (1-4672) for a move.
+        Calculates the action ID (1-4672) for a move: from_square * 73 + move type.
+
+        Squares and directions are taken from the perspective of the side to move
+        (ranks mirrored when Black is to move), matching get_board_vector.
 
         Args:
             move: The chess.Move object.
 
         Returns:
-            The absolute action ID (1-based) or None.
+            The action ID (1-based) or None.
         """
-        # Create piece instance map for current board state
-        piece_instance_map = create_piece_instance_map_4672(self)
-        
-        # Get piece details from the map
-        piece_details = piece_instance_map.get(move.from_square)
-        if piece_details is None:
+        piece = self.piece_at(move.from_square)
+        if piece is None:
             logging.warning(f"Move to ID: No piece found at source square {chess.square_name(move.from_square)}")
             return None
-            
-        color, piece_type, instance_index = piece_details
-        
-        # Calculate action ID using the 4672-specific function
+
+        relative_move = self._mirror_move(move) if self.turn == chess.BLACK else move
         action_id = get_action_id_for_piece_abs_4672(
-            move.uci(), color, piece_type, instance_index
+            relative_move.uci(), chess.WHITE, piece.piece_type, 0
         )
-        
+
         if action_id is None:
             logging.warning(f"Move to ID: Failed to calculate action ID for move {move.uci()}")
-            
+
         return action_id
     
     def set_fen(self, fen: str, piece_tracker_override: Optional[PieceTracker] = None, *args, **kwargs):
@@ -455,117 +447,80 @@ class LegacyChessBoard(BaseChessBoard):
 
     def get_board_vector(self, history_steps: int = 8) -> np.ndarray:
         """
-        Generates a 119x8x8 numpy array following AlphaZero-style input planes.
+        Generates a (history_steps * 14 + 7) x 8 x 8 array of AlphaZero chess input planes
+        (119 planes for the default 8 history steps).
 
-        Layout: 112 history planes (8 steps × [6 own + 6 opp + 2 repetition])
-                + 7 constant meta planes:
-                  - current player color (1 for white to move, -1 for black)
-                  - total move count normalized (fullmove number scaled to [0,1])
-                  - castling rights: WK, WQ, BK, BQ (1 if legal else 0)
-                  - halfmove clock normalized by 100 (number of moves without progress)
+        Everything is seen from the side to move ("P1"):
+          - the board is oriented to P1 (ranks mirrored when Black is to move);
+          - per history step (newest first): 6 planes of P1 pieces, 6 of P2 pieces,
+            2 repetition planes (position occurred once before / twice or more before);
+          - history steps before the start of the move stack are all zeros.
+        Constant planes: colour (1 White to move, -1 Black), total move count
+        (fullmove / 200, capped at 1), P1 castling (K, Q), P2 castling (K, Q),
+        no-progress count (halfmove clock / 100).
+
+        Repetitions are counted over the whole reversible stretch before each step
+        (positions cannot repeat across a capture or pawn move), not only within the
+        history window.
         """
-        # Validate history_steps (minimum 1)
         HISTORY_STEPS = max(1, int(history_steps))
         PLANES_PER_STEP = 14  # 6 own + 6 opp + 2 repetition
-        TOTAL_CHANNELS = HISTORY_STEPS * PLANES_PER_STEP + 7  # = 119 (14 * 8 (default history steps) + 7 (meta planes))
+        TOTAL_CHANNELS = HISTORY_STEPS * PLANES_PER_STEP + 7
 
         obs = np.zeros((TOTAL_CHANNELS, 8, 8), dtype=np.float32)
+        us = self.turn
+        flip = us == chess.BLACK
 
-        # --- Build history snapshots using a copy we can pop safely ---
+        # Walk back through the move stack. keys[i] / clocks[i] describe the position
+        # i plies ago; frames[i] holds its pieces for the first HISTORY_STEPS positions.
         board_copy: chess.Board = self.copy(stack=True)
-        history_keys: List[str] = []  # keys in backward order: T, T-1, ...
-        snapshots: List[Tuple[bool, List[Tuple[int, int, chess.Piece]]]] = []
-        # Each snapshot: (turn_is_white, list of (rank, file, piece))
-
-        steps_collected = 0
-        while steps_collected < HISTORY_STEPS:
-            # Key for repetition check: first 4 FEN fields
-            fen_parts = board_copy.fen().split(' ')
-            rep_key = ' '.join(fen_parts[:4])
-            history_keys.append(rep_key)
-
-            # Collect piece listing for this snapshot
-            pieces_state: List[Tuple[int, int, chess.Piece]] = []
-            for sq in chess.SQUARES:
-                piece = board_copy.piece_at(sq)
-                if piece is None:
-                    continue
-                rank = chess.square_rank(sq)
-                file = chess.square_file(sq)
-                pieces_state.append((rank, file, piece))
-            snapshots.append((board_copy.turn == chess.WHITE, pieces_state))
-
-            steps_collected += 1
-            if steps_collected >= HISTORY_STEPS:
-                break
-            if len(board_copy.move_stack) == 0:
+        keys: List[str] = []
+        clocks: List[int] = []
+        frames: List[List[Tuple[int, int, chess.Piece]]] = []
+        needed_depth = 0
+        while True:
+            depth = len(keys)
+            keys.append(" ".join(board_copy.fen().split(" ")[:4]))
+            clocks.append(board_copy.halfmove_clock)
+            if depth < HISTORY_STEPS:
+                frames.append([
+                    (chess.square_rank(sq), chess.square_file(sq), piece)
+                    for sq, piece in board_copy.piece_map().items()
+                ])
+                needed_depth = max(needed_depth, depth + board_copy.halfmove_clock)
+            if depth >= max(needed_depth, HISTORY_STEPS - 1) or not board_copy.move_stack:
                 break
             board_copy.pop()
 
-        # If fewer than HISTORY_STEPS, repeat the oldest snapshot
-        if len(snapshots) < HISTORY_STEPS:
-            oldest_turn, oldest_pieces = snapshots[-1]
-            oldest_key = history_keys[-1]
-            repeat_times = HISTORY_STEPS - len(snapshots)
-            snapshots.extend([(oldest_turn, oldest_pieces)] * repeat_times)
-            history_keys.extend([oldest_key] * repeat_times)
-
-        # --- Compute repetition counts per step (backward order) ---
-        # For step i, count = occurrences of the same rep_key in any earlier position (i+1..end)
-        # We cap the count at 2 to form two binary repetition planes (==1) and (>=2)
-        repetition_counts = [0] * HISTORY_STEPS
-        seen_counts: dict[str, int] = {}
-        for i in range(HISTORY_STEPS - 1, -1, -1):
-            key = history_keys[i]
-            count_in_suffix = seen_counts.get(key, 0)
-            repetition_counts[i] = 2 if count_in_suffix >= 2 else count_in_suffix
-            seen_counts[key] = count_in_suffix + 1
-
-        # --- Fill history planes ---
         ch = 0
         for step_idx in range(HISTORY_STEPS):
-            turn_is_white, pieces_state = snapshots[step_idx]
-            own_color = chess.WHITE if turn_is_white else chess.BLACK
+            if step_idx < len(frames):
+                for rank, file, piece in frames[step_idx]:
+                    row = 7 - rank if flip else rank
+                    offset = 0 if piece.color == us else 6
+                    obs[ch + offset + piece.piece_type - 1, row, file] = 1.0
+                window_end = min(len(keys), step_idx + clocks[step_idx] + 1)
+                repetitions = sum(
+                    1 for j in range(step_idx + 1, window_end) if keys[j] == keys[step_idx]
+                )
+                if repetitions >= 1:
+                    obs[ch + 12, :, :] = 1.0
+                if repetitions >= 2:
+                    obs[ch + 13, :, :] = 1.0
+            ch += PLANES_PER_STEP
 
-            # 6 own planes (P,N,B,R,Q,K) then 6 opp planes
-            # Map piece type (1..6) -> index 0..5
-            for rank, file, piece in pieces_state:
-                pt_idx = piece.piece_type - 1
-                if piece.color == own_color:
-                    obs[ch + pt_idx, rank, file] = 1.0
-                else:
-                    obs[ch + 6 + pt_idx, rank, file] = 1.0
-
-            ch += 12
-
-            # Repetition planes: exactly once before (==1) and twice-or-more before (>=2)
-            rep_count = repetition_counts[step_idx]
-            obs[ch, :, :] = 1.0 if rep_count == 1 else 0.0; ch += 1
-            obs[ch, :, :] = 1.0 if rep_count >= 2 else 0.0; ch += 1
-
-        # --- Constant meta planes (for current position self) ---
-        current_white_to_move = (self.turn == chess.WHITE)
-        obs[ch, :, :] = 1.0 if current_white_to_move else -1.0  # current player color
+        # --- Constant planes (current position) ---
+        obs[ch, :, :] = 1.0 if us == chess.WHITE else -1.0  # colour
         ch += 1
-
-        # Total move count (fullmove number) normalized to [0,1]
-        # Use a conservative scale to keep values in range during typical games
-        fullmove_norm = min(float(self.fullmove_number) / 200.0, 1.0)
-        obs[ch, :, :] = fullmove_norm
+        obs[ch, :, :] = min(float(self.fullmove_number) / 200.0, 1.0)  # total move count
         ch += 1
-
-        # Castling rights (WK, WQ, BK, BQ)
-        obs[ch, :, :] = 1.0 if self.has_kingside_castling_rights(chess.WHITE) else 0.0; ch += 1
-        obs[ch, :, :] = 1.0 if self.has_queenside_castling_rights(chess.WHITE) else 0.0; ch += 1
-        obs[ch, :, :] = 1.0 if self.has_kingside_castling_rights(chess.BLACK) else 0.0; ch += 1
-        obs[ch, :, :] = 1.0 if self.has_queenside_castling_rights(chess.BLACK) else 0.0; ch += 1
-
-        # Halfmove clock normalized by 100 (for 50-move rule)
-        obs[ch, :, :] = float(self.halfmove_clock) / 100.0
+        them = not us
+        obs[ch, :, :] = 1.0 if self.has_kingside_castling_rights(us) else 0.0; ch += 1
+        obs[ch, :, :] = 1.0 if self.has_queenside_castling_rights(us) else 0.0; ch += 1
+        obs[ch, :, :] = 1.0 if self.has_kingside_castling_rights(them) else 0.0; ch += 1
+        obs[ch, :, :] = 1.0 if self.has_queenside_castling_rights(them) else 0.0; ch += 1
+        obs[ch, :, :] = float(self.halfmove_clock) / 100.0  # no-progress count
         ch += 1
-
-        # Sanity check: ch should equal TOTAL_CHANNELS
-        # (Avoid raising to keep compatibility; rely on shape)
         return obs
 
 class FullyTrackedBoard(BaseChessBoard):
