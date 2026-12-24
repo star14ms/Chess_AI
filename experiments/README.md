@@ -28,7 +28,8 @@ experiments/
 | 2026-03-13 ~ 16 | supervised | 256x40-fc | Kaggle에서 mate, minimalMate, endgame 학습 (epoch 1~8) | mate-in-3/4 정확도가 100%에 못 미친 채 정체 → 12월 분석의 출발점 | git `1a26244` 등 |
 | 2026-12-01 ~ 12 | 코드 | → 256x19-conv73 | 데이터 · 지표 · 아키텍처 정비 (아래 "주요 결정") | `d60fea5`, `1baaefb`, `a6d7f01`, `03e64ac` | — |
 | **2026-12-13** | **supervised** | **256x19-conv73** | 가중치 기반 데이터 비율, 방어 측 수 제외, 19 epoch / 11h | val attacker ok 97.49%, mate-move ok 99.28%. **history plane 문제 발견** | [run](2026-12-13_supervised_256x19-conv73/README.md) |
-| 2026-12-22 | 코드 | — | 정확도 지표 수정, 최종 체크포인트 epoch 버그 수정 | `b8984cd` (+ epoch 버그 수정분) | — |
+| 2026-12-22 | 코드 | — | 정확도 지표 수정, 최종 체크포인트 epoch 버그 수정 | `b8984cd`, `1231a22` | — |
+| **2026-12-23** | **supervised** | **256x19-conv73** | 12-13 epoch 19에서 이어서 학습, LR 1e-5, epoch 20~38 | val attacker ok 98.49%, mate-move ok 99.75%. epoch 22 이후 정체, m4/m5 과적합 | [run](2026-12-23_supervised_256x19-conv73-resume/README.md) |
 
 ## 주요 결정 (2026-12)
 
