@@ -76,7 +76,7 @@ class SupervisedConfig:
     # successive epochs cover them; small sources are repeated.
     epoch_samples: Optional[int] = None
     # Cap on passes over one source per epoch, to limit memorising small sources.
-    max_epoch_repeats: Optional[float] = 4.0
+    max_epoch_repeats: Optional[float] = 2.0
     # Policy loss weight for defender plies (the side being mated, or the side not
     # making the tactic). Their labels are often one of several equally good moves;
     # 0 drops them from the policy loss.

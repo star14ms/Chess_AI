@@ -284,7 +284,7 @@ class MateInOneIterableDataset(IterableDataset):
             # Non-mate tactics have no distance to mate: their plies are not mate plies.
             is_mate = _is_mate_puzzle(themes)
 
-            board = create_board_from_fen(fen, action_space_size)
+            board = _board_with_history(entry, fen, action_space_size)
             parsed_moves: list[chess.Move] = []
             temp_board = board.copy(stack=False)
             valid = True
@@ -353,6 +353,28 @@ def create_board_from_fen(fen: str, action_space_size: int):
     else:
         board = FullyTrackedBoard(fen)
     return board
+
+
+
+def _board_with_history(entry: dict, fen: str, action_space_size: int):
+    """Board at the puzzle `fen`, reached through the real game when the row has history.
+
+    Rows from download/_9_build_history_dataset.py carry HistoryFEN + HistoryMoves; replaying
+    them fills the history planes (and repetition counts) like in RL. Rows without history,
+    or whose history does not lead to `fen`, start from the FEN alone (history planes zero).
+    """
+    history_fen = entry.get("HistoryFEN")
+    history_moves = entry.get("HistoryMoves")
+    if history_fen and history_moves is not None:
+        board = create_board_from_fen(history_fen, action_space_size)
+        try:
+            for uci in history_moves:
+                board.push(chess.Move.from_uci(uci))
+        except ValueError:
+            board = None
+        if board is not None and board.fen().split()[:2] == fen.split()[:2]:
+            return board
+    return create_board_from_fen(fen, action_space_size)
 
 
 MAX_ACCEPTED_ACTIONS = 16

@@ -15,18 +15,20 @@ hydra:
 
 supervised:
   # weight = share of training positions per epoch (all entries weighted, or none).
-  # minimal_endgames_value.jsonl: value-only (policy left to RL); build it with
-  # download/_7_build_minimal_endgame_value_dataset.py.
+  # *_history.json: puzzles with the real moves before them (download/_8_fetch_puzzle_games.py +
+  # download/_9_build_history_dataset.py), so all 8 history frames hold the real game like in RL.
+  # minimal_endgames_value.jsonl: value-only (policy left to RL), no history (frames zero);
+  # build it with download/_7_build_minimal_endgame_value_dataset.py.
   data_paths:
-    - {path: "${hydra:runtime.cwd}/data/mate_in_1_flipped.json", weight: 0.10}
-    - {path: "${hydra:runtime.cwd}/data/mate_in_2_flipped.json", weight: 0.15}
-    - {path: "${hydra:runtime.cwd}/data/mate_in_3_flipped.json", weight: 0.20}
-    - {path: "${hydra:runtime.cwd}/data/mate_in_4_flipped.json", weight: 0.15}
-    - {path: "${hydra:runtime.cwd}/data/mate_in_5_flipped.json", weight: 0.10}
-    - {path: "${hydra:runtime.cwd}/data/endgame_without_mate_flipped.json", weight: 0.25}  # non-mate tactics
+    - {path: "${hydra:runtime.cwd}/data/mate_in_1_history.json", weight: 0.10}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_2_history.json", weight: 0.15}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_3_history.json", weight: 0.20}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_4_history.json", weight: 0.15}
+    - {path: "${hydra:runtime.cwd}/data/mate_in_5_history.json", weight: 0.10}
+    - {path: "${hydra:runtime.cwd}/data/endgame_without_mate_history.json", weight: 0.25}  # non-mate tactics
     - {path: "${hydra:runtime.cwd}/data/minimal_endgames_value.jsonl", weight: 0.05}
   epoch_samples: 5000000 # training positions per epoch; null = every position once
-  max_epoch_repeats: 4 # cap on passes over one source per epoch (small files like mate_in_5)
+  max_epoch_repeats: 2 # cap on passes over one source per epoch (small files like mate_in_4/5 overfit at 4)
   epochs: 100 # upper bound only; max_time usually ends the run. Must exceed the resumed epoch.
   batch_size: 128
   val_batch_size: null  # If null, uses batch_size. Set to e.g. 512 for faster validation.
@@ -42,6 +44,7 @@ supervised:
   skip_value_sources: # file stems (or bucket labels m1..m6plus/endgame) excluded from the value loss
     - endgame_without_mate_flipped # non-mate tactics: ±1 by ply parity is not a real outcome
     - endgame_without_mate_flipped_expanded # same data, processed by download/_4_build_value_dataset.py
+    - endgame_without_mate_history # same puzzles with real game history
   val_split: 0.05 # keep fixed for a run: changing it moves puzzles between train and val
   seed: 1337
   early_stop_patience: 20 # epochs (~5M positions each)
