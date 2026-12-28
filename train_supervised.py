@@ -1034,6 +1034,27 @@ def _cleanup_ddp() -> None:
         dist.destroy_process_group()
 
 
+def _ddp_even_batches(loader, device: torch.device, enabled: bool):
+    """Yield batches while every rank still has one.
+
+    Ranks shard puzzles, not positions, and raw puzzles have 1-10+ positions each, so
+    ranks run out of batches at different steps. A rank that leaves the loop early would
+    wait in the metric all_reduce while the others wait in the gradient all_reduce (NCCL
+    timeout). Stopping all ranks at the shortest one drops at most a few batches.
+    """
+    if not enabled:
+        yield from loader
+        return
+    iterator = iter(loader)
+    while True:
+        batch = next(iterator, None)
+        flag = torch.tensor(0 if batch is None else 1, device=device, dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        if flag.item() == 0:
+            return
+        yield batch
+
+
 def _ddp_all_reduce(value: float, device: torch.device) -> float:
     tensor = torch.tensor(value, device=device, dtype=torch.float64)
     dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
@@ -1484,7 +1505,7 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
             train_dataset.set_epoch(epoch)
             current_lr = optimizer.param_groups[0]["lr"]
             batch_idx = 0
-            for obs, target, value_target, policy_mask, source_ids, has_value, accepted, mtm, role, themes in train_loader:
+            for obs, target, value_target, policy_mask, source_ids, has_value, accepted, mtm, role, themes in _ddp_even_batches(train_loader, device, ddp_enabled):
                 batch_idx += 1
                 obs = obs.to(device)
                 target = target.to(device)
@@ -1936,7 +1957,11 @@ def _train_worker(rank: int, world_size: int, cfg: DictConfig) -> None:
                     completed_epochs = epoch - start_epoch + 1
                     total_elapsed_seconds = time.time() - total_start_time
                     avg_epoch_seconds = total_elapsed_seconds / max(completed_epochs, 1)
-                    if total_elapsed_seconds + avg_epoch_seconds > max_time:
+                    stop = total_elapsed_seconds + avg_epoch_seconds > max_time
+                    if ddp_enabled:
+                        # Per-rank clocks differ slightly; one rank stopping alone would hang the rest.
+                        stop = _ddp_all_reduce(float(stop), device) > 0
+                    if stop:
                         if is_main:
                             print(
                                 "Stopping early to respect max_time="
