@@ -481,6 +481,13 @@ class ChessEnv(gym.Env):
         if options is not None:
             if 'fen' in options:
                 self.board.set_fen(options['fen'])
+            # Moves played after 'fen' (e.g. the real game leading to a puzzle), so the
+            # move stack and history planes hold those positions.
+            for uci in options.get('moves') or []:
+                move = chess.Move.from_uci(uci)
+                if move not in self.board.legal_moves:
+                    break
+                self.board.push(move)
             if 'turn' in options:
                 self.board.turn = options['turn']
 

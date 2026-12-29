@@ -473,21 +473,28 @@ class LegacyChessBoard(BaseChessBoard):
 
         # Walk back through the move stack. keys[i] / clocks[i] describe the position
         # i plies ago; frames[i] holds its pieces for the first HISTORY_STEPS positions.
+        # A key is (pieces, colours, turn, castling, legal ep square): the same identity
+        # as the first four FEN fields, without building FEN strings. frames[i] holds the
+        # 12 piece bitboards (P1 then P2) of the first HISTORY_STEPS positions.
         board_copy: chess.Board = self.copy(stack=True)
-        keys: List[str] = []
+        keys: list = []
         clocks: List[int] = []
-        frames: List[List[Tuple[int, int, chess.Piece]]] = []
+        frames: List[List[int]] = []
         needed_depth = 0
         while True:
             depth = len(keys)
-            keys.append(" ".join(board_copy.fen().split(" ")[:4]))
-            clocks.append(board_copy.halfmove_clock)
+            b = board_copy
+            pieces = (b.pawns, b.knights, b.bishops, b.rooks, b.queens, b.kings)
+            white, black = b.occupied_co[chess.WHITE], b.occupied_co[chess.BLACK]
+            keys.append((
+                pieces, white, black, b.turn, b.clean_castling_rights(),
+                b.ep_square if b.has_legal_en_passant() else None,
+            ))
+            clocks.append(b.halfmove_clock)
             if depth < HISTORY_STEPS:
-                frames.append([
-                    (chess.square_rank(sq), chess.square_file(sq), piece)
-                    for sq, piece in board_copy.piece_map().items()
-                ])
-                needed_depth = max(needed_depth, depth + board_copy.halfmove_clock)
+                own, opp = (white, black) if us == chess.WHITE else (black, white)
+                frames.append([bb & own for bb in pieces] + [bb & opp for bb in pieces])
+                needed_depth = max(needed_depth, depth + b.halfmove_clock)
             if depth >= max(needed_depth, HISTORY_STEPS - 1) or not board_copy.move_stack:
                 break
             board_copy.pop()
@@ -495,10 +502,11 @@ class LegacyChessBoard(BaseChessBoard):
         ch = 0
         for step_idx in range(HISTORY_STEPS):
             if step_idx < len(frames):
-                for rank, file, piece in frames[step_idx]:
-                    row = 7 - rank if flip else rank
-                    offset = 0 if piece.color == us else 6
-                    obs[ch + offset + piece.piece_type - 1, row, file] = 1.0
+                # bit (rank * 8 + file) -> [rank, file]; mirror ranks when Black is to move
+                planes = np.unpackbits(
+                    np.array(frames[step_idx], dtype="<u8").view(np.uint8), bitorder="little"
+                ).reshape(12, 8, 8)
+                obs[ch:ch + 12] = planes[:, ::-1, :] if flip else planes
                 window_end = min(len(keys), step_idx + clocks[step_idx] + 1)
                 repetitions = sum(
                     1 for j in range(step_idx + 1, window_end) if keys[j] == keys[step_idx]

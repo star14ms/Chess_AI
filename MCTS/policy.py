@@ -56,8 +56,9 @@ def execute_policy_mcts(
     """
     model.eval()  # Set model to evaluation mode
     
-    # Create MCTS root node
+    # Create MCTS root node (leaves are observed with the board's real move history)
     root_node = MCTSNode(board.copy())
+    root_node.history_board = MCTS.make_history_board(board, cfg.env.history_steps)
     
     # Initialize MCTS
     mcts_player = MCTS(
@@ -247,8 +248,9 @@ def execute_policy(cfg: DictConfig, model: nn.Module, board: LegacyChessBoard, d
     
     model.eval()
     
-    # Create MCTS root node
+    # Create MCTS root node (leaves are observed with the board's real move history)
     root_node = MCTSNode(board.copy())
+    root_node.history_board = MCTS.make_history_board(board, cfg.env.history_steps)
     
     # Initialize MCTS
     mcts_player = MCTS(

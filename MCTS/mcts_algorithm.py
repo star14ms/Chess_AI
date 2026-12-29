@@ -242,7 +242,8 @@ class MCTS:
                     board=child_board,
                     parent=leaf_node,
                     prior_p=prior_p,
-                    action_id_leading_here=action_id
+                    action_id_leading_here=action_id,
+                    move_leading_here=move,
                 )
                 leaf_node.children[action_id] = child_node
                 # Pre-initialize terminals by actual result type (checkmate vs draw), not by value.
@@ -294,7 +295,8 @@ class MCTS:
                         board=sim_board,
                         parent=leaf_node,
                         prior_p=prior_p,
-                        action_id_leading_here=action_id
+                        action_id_leading_here=action_id,
+                        move_leading_here=move,
                     )
                     leaf_node.children[action_id] = child_node
                     # Pre-initialize terminals by actual result type (checkmate vs draw), not by value.
@@ -347,6 +349,43 @@ class MCTS:
         leaf_board = leaf_node.get_board()
         return self._get_term_val(leaf_board)
 
+    @staticmethod
+    def make_history_board(board, history_steps: int):
+        """Copy of the game board keeping just the move stack the history planes can use.
+
+        Set it as root_node.history_board: leaves are then observed with the real game
+        history (previous positions and repetition counts), like AlphaZero. Without it
+        node boards have no move stack and every leaf would be seen with empty history.
+        A leaf d plies below the root reads root frames k < history_steps, and frame k
+        counts repetitions back to depth k + halfmove clock, so that depth suffices.
+        """
+        probe = board.copy(stack=history_steps)
+        needed = 0
+        for depth in range(history_steps):
+            needed = max(needed, depth + probe.halfmove_clock)
+            if not probe.move_stack:
+                break
+            probe.pop()
+        return board.copy(stack=max(history_steps - 1, needed))
+
+    def _observation_with_history(self, leaf_node: MCTSNode, leaf_board, steps: int) -> np.ndarray:
+        """Leaf observation with the real history: root history board + moves down the tree."""
+        path = []
+        node = leaf_node
+        while node.parent is not None:
+            path.append(node.move_leading_here)
+            node = node.parent
+        base = node.history_board
+        if base is None or any(move is None for move in path):
+            return leaf_board.get_board_vector(history_steps=steps)
+        for move in reversed(path):
+            base.push(move)
+        try:
+            return base.get_board_vector(history_steps=steps)
+        finally:
+            for _ in path:
+                base.pop()
+
     def _prepare_observation(self, leaf_node: MCTSNode, reuse_buffer: bool = True) -> torch.Tensor:
         """Prepares observation tensor for a leaf node. Returns None if terminal."""
         leaf_board = leaf_node.get_board()
@@ -355,7 +394,7 @@ class MCTS:
         steps = getattr(self.env, 'history_steps', None) if self.env is not None else None
         if steps is None:
             steps = self.history_steps
-        obs_vector = leaf_board.get_board_vector(history_steps=steps)
+        obs_vector = self._observation_with_history(leaf_node, leaf_board, steps)
         if not reuse_buffer:
             return torch.from_numpy(obs_vector).to(self.device, dtype=torch.float32)
 

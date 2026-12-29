@@ -29,7 +29,7 @@ from torch.amp import autocast, GradScaler
 
 # Assuming files are in the MCTS directory relative to the project root
 from mcts_node import MCTSNode
-from mcts_algorithm import MCTS
+from mcts_algorithm import MCTS, _restore_chess_stack
 from utils.profile_model import get_optimal_worker_count, profile_model, format_time
 from utils.progress import LoggingProgressWrapper, NullProgress
 from utils.thermal import maybe_pause_for_thermal_throttle
@@ -861,6 +861,30 @@ def _prefetch_next_obs(board_copy, action_id: int, history_steps: int):
         return None
 
 
+def _history_start(entry, puzzle_fen):
+    """(HistoryFEN, HistoryMoves) of a *_history.json row, or None."""
+    if not puzzle_fen or not isinstance(entry, dict):
+        return None
+    history_fen = entry.get("HistoryFEN")
+    history_moves = entry.get("HistoryMoves")
+    if not history_fen or not isinstance(history_moves, list):
+        return None
+    return history_fen, [str(m) for m in history_moves]
+
+
+def _restore_game_board(env, fen: str, saved_board) -> None:
+    """Put the game board back to `fen` with its move stack (history planes, repetitions)."""
+    board = env.board
+    if (
+        board.fen() == fen
+        and len(board.move_stack) == len(saved_board.move_stack)
+        and (not board.move_stack or board.move_stack[-1] == saved_board.move_stack[-1])
+    ):
+        return
+    board.set_fen(fen)
+    _restore_chess_stack(board, saved_board)
+
+
 # --- Self-Play Function (Update args to use config subsections) ---
 def run_self_play_game(
     cfg: OmegaConf,
@@ -895,6 +919,7 @@ def run_self_play_game(
     initial_dataset_label = None
     initial_dataset_source = None
     initial_solution_moves = None  # Labeled trajectory (Moves from dataset) for ground-truth comparison
+    initial_entry = None  # Full dataset row (may carry HistoryFEN / HistoryMoves)
     max_game_moves_override = None
     initial_board_fen_cfg = cfg.training.get('initial_board_fen', None)
     
@@ -938,7 +963,7 @@ def run_self_play_game(
                 initial_fen, initial_position_quality, initial_themes, initial_entry = _select_fen_from_source(selected_entry["source"])
                 initial_solution_moves = _extract_solution_moves(initial_entry) if initial_entry else None
         else:
-            initial_fen, initial_position_quality, initial_themes, _ = _select_fen_from_source(initial_board_fen_cfg)
+            initial_fen, initial_position_quality, initial_themes, initial_entry = _select_fen_from_source(initial_board_fen_cfg)
             initial_solution_moves = None
             if isinstance(initial_board_fen_cfg, str) and (
                 initial_board_fen_cfg.endswith(".json") or initial_board_fen_cfg.endswith(".jsonl")
@@ -959,7 +984,14 @@ def run_self_play_game(
     options = {
         'fen': initial_fen
     } if initial_fen else None
+    history_start = _history_start(initial_entry, initial_fen)
+    if history_start is not None:
+        # *_history.json rows: reach the puzzle through the real game so the history
+        # planes (and repetition counts) hold the actual previous positions.
+        options = {'fen': history_start[0], 'moves': history_start[1]}
     obs, _ = env.reset(options=options)
+    if history_start is not None and env.board.fen().split()[:4] != initial_fen.split()[:4]:
+        obs, _ = env.reset(options={'fen': initial_fen})
     if network is not None:
         network.eval()
 
@@ -1076,6 +1108,8 @@ def run_self_play_game(
         # Use FEN string for restoration (more efficient than full board copy)
         # The FEN string is immutable and won't be affected by any board modifications
         fen_string_before_mcts = cached_fen  # Use cached FEN instead of calling env.board.fen()
+        # set_fen() clears the move stack; keep it so the game keeps its history planes.
+        board_before_mcts = env.board.copy(stack=True)
         
         # Prefetch next observation when follow_dataset_trajectory: we know the next move, so
         # compute next state's obs in parallel with MCTS to overlap get_board_vector with search.
@@ -1111,6 +1145,7 @@ def run_self_play_game(
             # Use stack=False for MCTS nodes - they only need current position (FEN) for exploration.
             # Repetition detection is handled in the actual game board, not in MCTS tree nodes.
             root_node = MCTSNode(env.board.copy(stack=False))
+            root_node.history_board = MCTS.make_history_board(env.board, cfg.env.history_steps)
             mcts_env = env if cfg.env.render_mode == 'human' and not cfg.training.get('use_multiprocessing', False) else None
             draw_reward = cfg.training.get('draw_reward')
             draw_reward_table = cfg.training.get('draw_reward_table')
@@ -1138,7 +1173,7 @@ def run_self_play_game(
             mcts_elapsed = time.perf_counter() - mcts_start
             # Restore board state before any use of env.board.
             try:
-                env.board.set_fen(fen_string_before_mcts)
+                _restore_game_board(env, fen_string_before_mcts, board_before_mcts)
             except Exception as e:
                 logging.warning(f"Failed to restore board before legal_actions: {e}")
             # Use root_node.board for legal_actions: it is the pre-MCTS copy, never modified during
@@ -1315,11 +1350,7 @@ def run_self_play_game(
         try:
             # Restore board from the FEN string saved before MCTS (more reliable than board copy)
             # This ensures we restore to the exact state we saved, even if the board copy was modified
-            env.board.set_fen(fen_string_before_mcts)
-            
-            # Note: We don't restore move_stack because set_fen() already restores the board state correctly
-            # The FEN contains all necessary information (position, turn, castling rights, en passant)
-            # Repetition detection uses FEN-based position tracking, not move_stack
+            _restore_game_board(env, fen_string_before_mcts, board_before_mcts)
         except Exception as e:
             # If restoration fails, log warning but continue
             # The board might still be in a usable state

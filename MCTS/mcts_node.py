@@ -19,10 +19,16 @@ class MCTSNode:
     def __init__(self, board: FullyTrackedBoard | LegacyChessBoard,
                  parent: Optional['MCTSNode'] = None, 
                  prior_p: float = 0.0, 
-                 action_id_leading_here: Optional[int] = None
+                 action_id_leading_here: Optional[int] = None,
+                 move_leading_here: Optional[chess.Move] = None,
                 ): # Default to standard board
         self.parent = parent
         self.action_id_leading_here = action_id_leading_here # Action ID that led to this node from parent
+        # Move from parent to here: with the root's history_board it rebuilds the real move
+        # history for the network's history planes (node boards themselves carry no stack).
+        self.move_leading_here = move_leading_here
+        # Root only: the game board with its move stack (see MCTS.make_history_board).
+        self.history_board = None
         self.children: Dict[int, MCTSNode] = {}  # Keyed by action_id
         self.N = 0  # Visit count
         self.W = 0.0  # Total action value
