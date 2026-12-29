@@ -239,9 +239,11 @@ def _collect_dataset_entries(initial_board_fen_cfg):
             continue
         label = None
         max_game_moves = None
+        follow_trajectory = None
         if isinstance(entry, dict):
             label = entry.get("label") or entry.get("name")
             max_game_moves = entry.get("max_game_moves")
+            follow_trajectory = entry.get("follow_trajectory")
         if not label:
             label = _shorten_dataset_label(source)
         source_lower = str(source).lower()
@@ -251,6 +253,8 @@ def _collect_dataset_entries(initial_board_fen_cfg):
         entry_info = {"source": source, "weight": entry_weight, "label": label}
         if max_game_moves is not None:
             entry_info["max_game_moves"] = max_game_moves
+        if follow_trajectory is not None:
+            entry_info["follow_trajectory"] = bool(follow_trajectory)
         entries.append(entry_info)
     if not entries:
         return []
@@ -920,6 +924,8 @@ def run_self_play_game(
     initial_dataset_source = None
     initial_solution_moves = None  # Labeled trajectory (Moves from dataset) for ground-truth comparison
     initial_entry = None  # Full dataset row (may carry HistoryFEN / HistoryMoves)
+    # Play the dataset solution while on it; a dataset entry's follow_trajectory overrides this.
+    follow_dataset = bool(cfg.training.get("follow_dataset_trajectory", False))
     max_game_moves_override = None
     initial_board_fen_cfg = cfg.training.get('initial_board_fen', None)
     
@@ -954,6 +960,8 @@ def run_self_play_game(
                 initial_dataset_id = selected_idx
                 initial_dataset_label = selected_entry["label"]
                 max_game_moves_override = selected_entry.get("max_game_moves")
+                if selected_entry.get("follow_trajectory") is not None:
+                    follow_dataset = bool(selected_entry["follow_trajectory"])
                 source_value = selected_entry.get("source")
                 if isinstance(source_value, str):
                     if source_value.endswith(".json") or source_value.endswith(".jsonl"):
@@ -972,6 +980,8 @@ def run_self_play_game(
                 initial_dataset_label = _shorten_dataset_label(initial_board_fen_cfg)
             if isinstance(initial_board_fen_cfg, dict):
                 max_game_moves_override = initial_board_fen_cfg.get("max_game_moves")
+                if initial_board_fen_cfg.get("follow_trajectory") is not None:
+                    follow_dataset = bool(initial_board_fen_cfg["follow_trajectory"])
                 for key in ("path", "file", "dataset"):
                     source_value = initial_board_fen_cfg.get(key)
                     if isinstance(source_value, str):
@@ -1126,7 +1136,7 @@ def run_self_play_game(
             else None
         )
         follow_trajectory_pre = (
-            cfg.training.get("follow_dataset_trajectory", False)
+            follow_dataset
             and cfg.training.get("follow_dataset_trajectory_obs_prefetch", True)
             and ground_truth_action_pre is not None
             and ground_truth_action_pre in legal_actions_pre
@@ -1215,7 +1225,7 @@ def run_self_play_game(
                 else None
             )
             follow_trajectory = (
-                cfg.training.get("follow_dataset_trajectory", False)
+                follow_dataset
                 and ground_truth_action is not None
                 and ground_truth_action in legal_actions
             )
@@ -1301,7 +1311,7 @@ def run_self_play_game(
                 else None
             )
             follow_trajectory = (
-                cfg.training.get("follow_dataset_trajectory", False)
+                follow_dataset
                 and ground_truth_action is not None
                 and ground_truth_action in legal_actions
             )

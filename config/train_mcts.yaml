@@ -150,20 +150,26 @@ training:
     #   max_game_moves: 19
 
   follow_dataset_trajectory: true # If true, select dataset move deterministically when on solution path (policy target still from MCTS)
+  # Per dataset: an initial_board_fen entry with follow_trajectory: true/false overrides follow_dataset_trajectory
+  # (e.g. self-play on mate_in_1..3, follow the solution on mate_in_4/5).
   follow_dataset_trajectory_obs_prefetch: true  # Prefetch next observation in parallel with MCTS when following trajectory
   progress_bar: true
   max_training_time_seconds: null # Maximum training time in seconds. At the end of each iteration, predicts total elapsed time after next iteration and stops if it would exceed this limit. Set to null to disable. Example: 3600 for 1 hour, 7200 for 2 hours.
   draw_reward: 0.0 # Fixed reward value for draws. Set to null to use draw_reward_table
-  # Dict: draw_termination -> int. 0 = exclude from buffer; n>0 = store only last n moves; absent = full game
   draw_sample_ratio: null  # null = uniform. 0.4 = 40% draws per batch. Control draw ratio directly.
-  last_n_moves_to_store:
-    THREEFOLD_REPETITION: 9
-    FIVEFOLD_REPETITION: 9
-    STALEMATE: 1
-    FIFTY_MOVES: 0
-    SEVENTYFIVE_MOVES: 0
-    MAX_MOVES: 0
-    INSUFFICIENT_MATERIAL: 2
+  # Dict: draw_termination -> int. 0 = exclude from buffer; n>0 = store only last n moves; absent = full game.
+  # {} = store every draw in full (AlphaZero). Short puzzle curricula need that: a game cut at
+  # max_game_moves is a failure to mate and still carries MCTS policy targets for every move.
+  last_n_moves_to_store: {}
+  # For long games from the initial position, so draws do not flood the buffer:
+  # last_n_moves_to_store:
+  #   THREEFOLD_REPETITION: 9
+  #   FIVEFOLD_REPETITION: 9
+  #   STALEMATE: 1
+  #   FIFTY_MOVES: 0
+  #   SEVENTYFIVE_MOVES: 0
+  #   MAX_MOVES: 0
+  #   INSUFFICIENT_MATERIAL: 2
   # draw_reward_table:
   #   THREEFOLD_REPETITION:
   #     winning: -0.9
