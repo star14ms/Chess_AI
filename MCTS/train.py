@@ -33,7 +33,7 @@ from mcts_algorithm import MCTS, _restore_chess_stack
 from utils.profile_model import get_optimal_worker_count, profile_model, format_time
 from utils.progress import LoggingProgressWrapper, NullProgress
 from utils.thermal import maybe_pause_for_thermal_throttle
-from inference_server import InferenceClient, inference_server_worker, inference_server_worker_tpu, _resolve_self_play_dtype
+from inference_server import InferenceClient, inference_server_worker, inference_server_worker_tpu, _resolve_self_play_dtype, cast_inference_network
 from utils.training_utils import (
     RewardComputer,
     freeze_first_n_conv_layers,
@@ -363,8 +363,7 @@ def self_play_worker(
         network.load_state_dict(network_state_dict)
         network.to(device).eval()
         sp_dtype = _resolve_self_play_dtype(cfg, device_str)
-        if sp_dtype == torch.float16:
-            network.half()
+        cast_inference_network(network, sp_dtype)
     else:
         network = None
 
@@ -449,8 +448,7 @@ def continual_self_play_worker(
                 pass
         network.to(device).eval()
         sp_dtype = _resolve_self_play_dtype(cfg, device_str)
-        if sp_dtype == torch.float16:
-            network.half()
+        cast_inference_network(network, sp_dtype)
     last_mtime = os.path.getmtime(checkpoint_path) if os.path.exists(checkpoint_path) else 0.0
     reload_lock = threading.Lock() if (games_per_worker > 1 and network is not None) else None
 
@@ -478,8 +476,7 @@ def continual_self_play_worker(
                                     if sd is not None and not _state_dict_has_nan_or_inf(sd):
                                         network.load_state_dict(sd)
                                         network.to(device).eval()
-                                        if sp_dtype == torch.float16:
-                                            network.half()
+                                        cast_inference_network(network, sp_dtype)
                                         last_mtime = mtime
                                 except Exception:
                                     pass

@@ -38,16 +38,30 @@ def _create_network_from_cfg(cfg):
 
 
 def _resolve_self_play_dtype(cfg, device_str: str) -> torch.dtype:
-    """Resolve self-play inference dtype: float16 by default on cuda/mps, float32 elsewhere."""
+    """Resolve self-play inference dtype.
+
+    null/auto: float16 on cuda/mps, float32 elsewhere (TPU/XLA, CPU).
+    "float16"/"fp16"/"half", "bfloat16"/"bf16" (native 16-bit type on TPU), else float32.
+    """
     dtype_str = cfg.training.get("self_play_dtype") if cfg else None
     if dtype_str in (None, "", "null", "auto"):
         ds = (device_str or "").lower()
         if "cuda" in ds or ds == "mps":
             return torch.float16
         return torch.float32
-    if str(dtype_str).lower() in ("float16", "fp16", "half"):
+    name = str(dtype_str).lower()
+    if name in ("float16", "fp16", "half"):
         return torch.float16
+    if name in ("bfloat16", "bf16"):
+        return torch.bfloat16
     return torch.float32
+
+
+def cast_inference_network(network, dtype: torch.dtype):
+    """Cast a self-play network to a 16-bit inference dtype (no-op for float32)."""
+    if dtype in (torch.float16, torch.bfloat16):
+        network.to(dtype)
+    return network
 
 
 def _state_dict_has_nan_or_inf(state_dict: dict) -> bool:
@@ -111,8 +125,7 @@ def inference_server_worker(
                     logger.warning(f"InferenceServer: load_state_dict failed: {e}")
         network.to(device).eval()
         inference_dtype = _resolve_self_play_dtype(cfg, device_str)
-        if inference_dtype == torch.float16:
-            network.half()
+        cast_inference_network(network, inference_dtype)
 
         last_mtime = 0.0
         if checkpoint_path and os.path.exists(checkpoint_path):
@@ -146,8 +159,7 @@ def inference_server_worker(
                             if sd is not None and not _state_dict_has_nan_or_inf(sd):
                                 network.load_state_dict(sd)
                                 network.to(device).eval()
-                                if inference_dtype == torch.float16:
-                                    network.half()
+                                cast_inference_network(network, inference_dtype)
                                 last_mtime = mtime
                             elif sd is not None and logging_enabled:
                                 logger.warning("InferenceServer: Rejected checkpoint with NaN/Inf - keeping previous weights")
@@ -299,8 +311,7 @@ def inference_server_worker_tpu(
             pass
     network.to(device).eval()
     inference_dtype = _resolve_self_play_dtype(cfg, device_str)
-    if inference_dtype == torch.float16:
-        network.half()
+    cast_inference_network(network, inference_dtype)
 
     last_mtime = 0.0
     if checkpoint_path and os.path.exists(checkpoint_path):
@@ -329,8 +340,7 @@ def inference_server_worker_tpu(
                         ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
                         network.load_state_dict(ckpt["model_state_dict"])
                         network.to(device).eval()
-                        if inference_dtype == torch.float16:
-                            network.half()
+                        cast_inference_network(network, inference_dtype)
                         last_mtime = mtime
                     except Exception:
                         pass

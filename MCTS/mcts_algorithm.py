@@ -487,7 +487,9 @@ class MCTS:
                         policy_logits, value_pred = self.inference_client.predict(obs_tensor)
                     else:
                         policy_logits, value_pred = self.network(obs_tensor)
-                policy_logits = policy_logits.squeeze(0)
+                # 16-bit inference: do softmax / backup in float32
+                policy_logits = policy_logits.float().squeeze(0)
+                value_pred = value_pred.float()
                 value = value_pred.item() # Use network's value prediction
 
                 # 3. Calculate Probabilities (mask illegal moves before softmax)
@@ -613,6 +615,8 @@ class MCTS:
                     policy_logits_batch, value_preds_batch = self.inference_client.predict(obs_batch)
                 else:
                     policy_logits_batch, value_preds_batch = self.network(obs_batch)
+            policy_logits_batch = policy_logits_batch.float()
+            value_preds_batch = value_preds_batch.float()
 
         # Phase 4: EXPAND & BACKPROP - Remove virtual loss, expand, backprop
         obs_index_to_batch = {leaf_idx: batch_idx for batch_idx, leaf_idx in enumerate(obs_indices)}
