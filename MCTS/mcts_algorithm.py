@@ -66,6 +66,10 @@ class MCTS:
                  draw_reward_table: Optional[dict] = None,  # {termination: {quality: reward}} for position-aware term_val
                  initial_position_quality: Optional[str] = None,  # 'winning'|'losing'|'equal' from White's perspective
                  self_play_dtype: Optional[torch.dtype] = None,  # Dtype for network inference; None = float32
+                 min_iterations: Optional[int] = None,  # KLD-gain early stop: never stop before this many sims
+                 kld_gain_threshold: Optional[float] = None,  # Stop when KL(prev||cur) of root visits per sim drops below this; None = off
+                 kld_check_interval: int = 64,  # Sims between KLD-gain checks
+                 kld_patience: int = 2,  # Consecutive checks below the threshold needed to stop
                  ):
         self.network = network
         self.device = torch.device(device)
@@ -81,6 +85,11 @@ class MCTS:
         self.draw_reward_table = draw_reward_table
         self.initial_position_quality = initial_position_quality
         self.self_play_dtype = self_play_dtype if self_play_dtype is not None else torch.float32
+        self.min_iterations = min_iterations
+        self.kld_gain_threshold = kld_gain_threshold
+        self.kld_check_interval = max(1, int(kld_check_interval))
+        self.kld_patience = max(1, int(kld_patience))
+        self.last_search_iterations = 0  # Sims actually run by the last search() (early stop may cut it)
         if self.network is None and self.inference_client is None:
             raise ValueError("MCTS requires either a network or an inference client.")
         if self.network is not None:
@@ -638,6 +647,22 @@ class MCTS:
 
         return len(leaves)
 
+    # --- KLD-gain early stop (Leela Chess Zero style) ---
+    @staticmethod
+    def _root_visits(root_node: MCTSNode) -> np.ndarray:
+        return np.array([child.N for _, child in sorted(root_node.children.items())], dtype=np.float64)
+
+    def _kld_converged(self, root_node: MCTSNode, previous: Optional[np.ndarray], sims_since: int):
+        """(stop?, current visits). Stop once the root visit distribution barely moves per sim."""
+        current = self._root_visits(root_node)
+        if previous is None or sims_since <= 0 or len(previous) != len(current) or current.sum() <= 0:
+            return False, current
+        p_old = previous / previous.sum()
+        p_new = current / current.sum()
+        mask = p_old > 0  # visits only grow, so p_new > 0 wherever p_old > 0
+        kl = float(np.sum(p_old[mask] * np.log(p_old[mask] / p_new[mask])))
+        return kl / sims_since < self.kld_gain_threshold, current
+
     # --- Main Search Function ---
     def search(self, root_node: MCTSNode, iterations: int, batch_size: int = 1, progress: Progress | None = None):
         self._search_iterations = iterations  # Used when pre-initializing terminal children (checkmate/stalemate)
@@ -653,6 +678,13 @@ class MCTS:
         if progress is not None:
             mcts_task_id = progress.add_task(f"  ├─ MCTS Sims (0/{iterations})", total=iterations, transient=True, start=False)
             progress.start_task(mcts_task_id)
+
+        early_stop = self.kld_gain_threshold is not None and self.kld_gain_threshold > 0
+        min_sims = min(iterations, self.min_iterations or 0)
+        kld_previous = None
+        kld_last_check = 0
+        kld_calm_checks = 0  # consecutive checks below the threshold (one calm check can precede a late shift)
+        self.last_search_iterations = iterations
 
         if batch_size > 1:
             # Batched search path with dynamic batching
@@ -673,6 +705,13 @@ class MCTS:
                 sims_done += performed
                 if mcts_task_id is not None and progress is not None:
                     progress.update(mcts_task_id, advance=performed, description=f"  ├─ MCTS Sims ({sims_done}/{iterations}) [batch={actual_batch}]")
+                if early_stop and sims_done - kld_last_check >= self.kld_check_interval:
+                    calm, kld_previous_new = self._kld_converged(root_node, kld_previous, sims_done - kld_last_check)
+                    kld_previous, kld_last_check = kld_previous_new, sims_done
+                    kld_calm_checks = kld_calm_checks + 1 if calm else 0
+                    if kld_calm_checks >= self.kld_patience and sims_done >= min_sims:
+                        break
+            self.last_search_iterations = sims_done
         else:
             # Sequential search path (original logic)
             for i in range(iterations):
@@ -688,6 +727,14 @@ class MCTS:
 
                 if mcts_task_id is not None and progress is not None:
                      progress.update(mcts_task_id, advance=1, description=f"  ├─ MCTS Sims ({i+1}/{iterations})")
+                sims_done = i + 1
+                self.last_search_iterations = sims_done
+                if early_stop and sims_done - kld_last_check >= self.kld_check_interval:
+                    calm, kld_previous_new = self._kld_converged(root_node, kld_previous, sims_done - kld_last_check)
+                    kld_previous, kld_last_check = kld_previous_new, sims_done
+                    kld_calm_checks = kld_calm_checks + 1 if calm else 0
+                    if kld_calm_checks >= self.kld_patience and sims_done >= min_sims:
+                        break
 
         if mcts_task_id is not None and progress is not None:
             progress.stop_task(mcts_task_id)

@@ -41,6 +41,12 @@ class MCTSConfig:
     dirichlet_epsilon: float = 0.25
     batch_size: int = 1  # Number of leaves to evaluate in one batched network call
     pre_init_draws: bool = False  # Pre-initialize draw terminals (stalemate, insufficient material, etc.) with term_val. False = only checkmate pre-init.
+    # KLD-gain early stop: every kld_check_interval sims, stop once KL(prev||cur) of the root visit
+    # distribution per sim is below kld_gain_threshold (easy / forced positions); iterations is the cap.
+    min_iterations: Optional[int] = None
+    kld_gain_threshold: Optional[float] = None  # None = always run `iterations` sims
+    kld_check_interval: int = 64
+    kld_patience: int = 2  # consecutive calm checks needed to stop (one calm check can precede a late shift)
 
 
 @dataclass

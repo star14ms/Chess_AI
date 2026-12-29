@@ -1174,6 +1174,10 @@ def run_self_play_game(
                 draw_reward_table=draw_reward_table,
                 initial_position_quality=initial_position_quality,
                 self_play_dtype=sp_dtype,
+                min_iterations=cfg.mcts.get('min_iterations', None),
+                kld_gain_threshold=cfg.mcts.get('kld_gain_threshold', None),
+                kld_check_interval=cfg.mcts.get('kld_check_interval', 64),
+                kld_patience=cfg.mcts.get('kld_patience', 2),
             )
             mcts_start = time.perf_counter()
             mcts_player.search(root_node, mcts_iterations, batch_size=cfg.mcts.batch_size, progress=progress)
@@ -1204,6 +1208,7 @@ def run_self_play_game(
             # Monitor MCTS tree size
             try:
                 tree_stats = root_node.get_tree_stats()
+                tree_stats['sims'] = mcts_player.last_search_iterations
                 tree_stats_list.append(tree_stats)
             except Exception:
                 # If tree stats calculation fails, continue without it
@@ -1630,7 +1635,8 @@ def run_self_play_game(
             'max_nodes': max(s['node_count'] for s in tree_stats_list),
             'avg_depth': sum(s['max_depth'] for s in tree_stats_list) / len(tree_stats_list),
             'max_depth': max(s['max_depth'] for s in tree_stats_list),
-            'avg_branching': sum(s['avg_branching'] for s in tree_stats_list) / len(tree_stats_list)
+            'avg_branching': sum(s['avg_branching'] for s in tree_stats_list) / len(tree_stats_list),
+            'avg_sims': sum(s.get('sims', 0) for s in tree_stats_list) / len(tree_stats_list),
         }
     
     # Store the actual computed reward for the first state (for logging/debugging)
@@ -3309,7 +3315,8 @@ def run_training_loop(cfg: DictConfig) -> None:
                 avg_depth = sum(s['avg_depth'] for s in tree_stats_all) / len(tree_stats_all)
                 max_depth = max(s['max_depth'] for s in tree_stats_all)
                 avg_branching = sum(s['avg_branching'] for s in tree_stats_all) / len(tree_stats_all)
-                tree_stats_info = f" | MCTS: nodes={avg_nodes:.0f}/{max_nodes:.0f}, depth={avg_depth:.1f}/{max_depth:.0f}, branch={avg_branching:.2f}"
+                avg_sims = sum(s.get('avg_sims', 0) for s in tree_stats_all) / len(tree_stats_all)
+                tree_stats_info = f" | MCTS: sims/move={avg_sims:.0f}, nodes={avg_nodes:.0f}/{max_nodes:.0f}, depth={avg_depth:.1f}/{max_depth:.0f}, branch={avg_branching:.2f}"
         
         # Breakdown avg nodes by initial dataset label (e.g., m1..m5)
         tree_stats_by_label_info = ""
@@ -3321,8 +3328,9 @@ def run_training_loop(cfg: DictConfig) -> None:
                 if not stats or not label:
                     continue
                 if label not in label_stats:
-                    label_stats[label] = {'sum_nodes': 0.0, 'count': 0}
+                    label_stats[label] = {'sum_nodes': 0.0, 'sum_sims': 0.0, 'count': 0}
                 label_stats[label]['sum_nodes'] += stats.get('avg_nodes', 0.0)
+                label_stats[label]['sum_sims'] += stats.get('avg_sims', 0.0)
                 label_stats[label]['count'] += 1
             if label_stats:
                 label_parts = []
@@ -3333,8 +3341,9 @@ def run_training_loop(cfg: DictConfig) -> None:
                 for label in sorted(label_stats.keys(), key=_label_sort_key):
                     count = label_stats[label]['count']
                     avg_nodes_label = label_stats[label]['sum_nodes'] / max(1, count)
-                    label_parts.append(f"{label}={avg_nodes_label:.0f} ({count})")
-                tree_stats_by_label_info = "MCTS avg nodes by dataset (# games): " + ", ".join(label_parts)
+                    avg_sims_label = label_stats[label]['sum_sims'] / max(1, count)
+                    label_parts.append(f"{label}={avg_nodes_label:.0f}/{avg_sims_label:.0f} ({count})")
+                tree_stats_by_label_info = "MCTS avg nodes/sims per move by dataset (# games): " + ", ".join(label_parts)
         
         buffer_info = f", buffer={len(replay_buffer)}"
         
