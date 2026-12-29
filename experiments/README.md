@@ -31,6 +31,8 @@ experiments/
 | 2026-12-22 | 코드 | — | 정확도 지표 수정, 최종 체크포인트 epoch 버그 수정 | `b8984cd`, `1231a22` | — |
 | **2026-12-23** | **supervised** | **256x19-conv73** | 12-13 epoch 19에서 이어서 학습, LR 1e-5, epoch 20~38 | val attacker ok 98.49%, mate-move ok 99.75%. epoch 22 이후 정체, m4/m5 과적합 | [run](2026-12-23_supervised_256x19-conv73-resume/README.md) |
 | 2026-12-24 | 코드 · 데이터 | 256x19-conv73 (입력 표현 v2) | **입력 표현을 AlphaZero 방식으로 변경 + 실제 게임 기록 데이터**. 이전 체크포인트 전부 호환 안 됨 → supervised 처음부터 | 아래 "2026-12-24 결정" | — |
+| 2026-12-27 | 코드 | — | DDP에서 GPU마다 배치 수가 달라 epoch 1 끝에 NCCL timeout → 모든 rank가 함께 멈추게 수정 | `bd9efb7` | — |
+| **2026-12-28** | **supervised** | **256x19-conv73-v2** | 입력 표현 v2 + `*_history.json`으로 처음부터, 17 epoch / 11h40m | val attacker ok 97.06%, mate-move ok 99.36%. **실제 게임 history에서 mate-in-1 99.05%** (이전 모델 0.47%) | [run](2026-12-28_supervised_256x19-conv73-v2/README.md) |
 
 ## 주요 결정 (2026-12)
 
@@ -69,6 +71,6 @@ experiments/
 
 ## 미해결 이슈
 
-1. ~~supervised 입력에 history가 없음~~ → 2026-12-24 결정으로 해결 중. 실제 게임 기록을 넣었을 때 epoch 19 체크포인트의 mate-in-1 정확도는 **0.5%** 였습니다(FEN만 넣으면 99.3%). 원본 퍼즐 수순으로 일부만 채우는 보정 학습은 효과가 없었습니다(0%). 자세한 내용: [2026-12-13 run](2026-12-13_supervised_256x19-conv73/README.md#1-history-plane이-비어-있는-입력으로만-학습됨)
-2. RL 시작 기준 (잠정): mate-move ok ≥ 99%, attacker ok ≥ 95%, epoch당 향상 거의 0. 2026-12-13 run은 FEN만 입력할 때는 이 기준을 충족합니다.
+1. ~~supervised 입력에 history가 없음~~ → **해결** ([2026-12-28 run](2026-12-28_supervised_256x19-conv73-v2/README.md)). 실제 게임 기록을 넣었을 때 mate-in-1 정확도가 0.5% → 99.05%가 됐습니다. 대신 history가 빈 입력(FEN 하나)에서는 50%입니다.
+2. RL 시작 기준 (잠정): 실제 history 입력에서 mate-move ok ≥ 99%, val attacker ok ≥ 95%. 2026-12-28 run이 충족합니다(99.05%, 97.06%).
 3. 아직 구현하지 않은 아이디어: 정답이 여러 개인 경우를 위한 set-marginal loss(`-log Σ_{a∈A} p(a)`), tactics의 Stockfish 기반 soft value.

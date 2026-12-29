@@ -1,0 +1,15 @@
+- network.initial_conv_block_out_channels=[256]
+- network.num_residual_layers=19
+- network.residual_blocks_out_channels=[[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256],[256]]
+- network.dim_piece_type=0
+- supervised.epochs=100
+- supervised.learning_rate=1e-4
+- supervised.resume_reset_training_state=True
+- supervised.val_split=0.05
+- supervised.resume=null
+- supervised.batch_size=512
+- supervised.val_batch_size=2048
+- supervised.logging.no_progress=True
+- supervised.amp=True
+- supervised.max_time=42600
+- supervised.data_paths=[{path:/kaggle/input/lichess-mate-position/mate_in_1_history.json,weight:0.1},{path:/kaggle/input/lichess-mate-position/mate_in_2_history.json,weight:0.15},{path:/kaggle/input/lichess-mate-position/mate_in_3_history.json,weight:0.2},{path:/kaggle/input/lichess-mate-position/mate_in_4_history.json,weight:0.15},{path:/kaggle/input/lichess-mate-position/mate_in_5_history.json,weight:0.1},{path:/kaggle/input/lichess-mate-position/endgame_without_mate_history.json,weight:0.25},{path:/kaggle/input/lichess-mate-position/minimal_endgames_value.jsonl,weight:0.05}]
