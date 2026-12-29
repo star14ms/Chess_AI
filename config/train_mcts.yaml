@@ -60,6 +60,13 @@ mcts:
   dirichlet_epsilon: 0.25
   batch_size: 32  # Per-game batch (keep small to avoid MCTS variance)
   pre_init_draws: true  # Pre-init draw terminals (stalemate, insufficient material, etc.). Set true to enable; false to revert.
+  # KLD-gain early stop (Leela Chess Zero style): every kld_check_interval sims, stop once the root
+  # visit distribution changes less than kld_gain_threshold (KL per sim). iterations stays the cap,
+  # so forced / easy positions stop early and contested ones (e.g. counterattacks) use the full budget.
+  min_iterations: 128
+  kld_gain_threshold: null  # null = always run `iterations` sims
+  kld_check_interval: 64
+  kld_patience: 2  # consecutive checks below the threshold needed to stop
   
 optimizer:
   _target_: utils.config_schema_rl.OptimizerConfig

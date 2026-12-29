@@ -258,9 +258,9 @@ class BaseChessBoard(chess.Board):
             raise ValueError("push() received None or null move.")
         super().push(move)
         
-    def pop(self):
-        """Pops a move from the board."""
-        super().pop()
+    def pop(self) -> chess.Move:
+        """Pops a move from the board and returns it (python-chess repetition checks rely on it)."""
+        return super().pop()
         
     def reset(self):
         """Resets the board to the standard starting position and populates the tracker."""
